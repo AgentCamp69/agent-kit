@@ -7,17 +7,19 @@ The full-screen UI runs each tool as a child process of this same file.
 import base64, binascii, colorsys, concurrent.futures as cf, datetime as dt, difflib
 import atexit, hashlib, http.client, ipaddress, json, math, os, random, re, secrets
 import shlex
-import select, shutil, signal, socket, ssl, string, struct, subprocess, sys, tempfile, textwrap, time
+import queue, select, shutil, signal, socket, ssl, string, struct, subprocess, sys, tempfile, textwrap, threading, time
 import unicodedata, urllib.error, urllib.parse, urllib.request, uuid
 
 CHILD = os.environ.get("KIT_CHILD") == "1"
+WIN = os.name == "nt"
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if WIN else 0
 COLOR = (CHILD or sys.stdout.isatty()) and "NO_COLOR" not in os.environ
 UA = {"User-Agent": "kit/1.0"}
 
 ORANGE, CREAM, DIM, FAINT = (215, 119, 87), (240, 232, 220), (140, 136, 145), (72, 70, 82)
 GREEN, RED, YELLOW, BLUE = (126, 200, 130), (240, 100, 100), (240, 200, 100), (110, 175, 245)
 PURPLE, PINK, CYAN = (180, 140, 250), (245, 130, 180), (100, 215, 220)
-CATS = {"Network": CYAN, "Websites": BLUE, "Dev": PURPLE, "Your PC": YELLOW,
+CATS = {"Network": CYAN, "Websites": BLUE, "Dev": PURPLE, "Your PC": YELLOW, "GitHub": (90, 225, 115),
         "Minecraft": GREEN, "Fun": PINK}
 
 
@@ -121,7 +123,7 @@ def size(n):
 
 
 def when(d):
-    return d.astimezone().strftime("%a %b %-d %Y, %-I:%M:%S %p")
+    return stamp(d.astimezone(), "%a %b %-d %Y, %-I:%M:%S %p")
 
 
 def ago(secs):
@@ -209,44 +211,658 @@ def fetch(url, follow=True, timeout=10):
     return r.status, r.headers, r
 
 
+# ───────────────────────────── the operating system ─────────────────────────────
+# Everything that differs between Windows and Linux lives here. Linux reads /proc
+# directly, so it works the same on every distro without extra packages.
+def stamp(d, fmt):
+    """strftime where %-d and friends (no leading zero) also work on Windows."""
+    return d.strftime(fmt.replace("%-", "%#") if WIN else fmt)
+
+
+def clock():
+    return stamp(dt.datetime.now(), "%-I:%M:%S %p")
+
+
+def folder_for(kind):
+    """Where kit keeps its own files: kind is 'data' or 'config'."""
+    var, win, nix = {"data": ("XDG_DATA_HOME", "LOCALAPPDATA", "~/.local/share"),
+                     "config": ("XDG_CONFIG_HOME", "APPDATA", "~/.config")}[kind]
+    base = os.environ.get(var) or (WIN and os.environ.get(win)) or os.path.expanduser(nix)
+    return os.path.join(base, "kit")
+
+
+def run(cmd, **kw):
+    """Run a helper program quietly; None if it isn't installed."""
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              encoding="utf-8", errors="replace", creationflags=NO_WINDOW, **kw)
+    except (FileNotFoundError, PermissionError):
+        return None
+
+
+def powershell(script, **env):
+    """Run a fixed script and return its JSON as a list. Values go in through env, never into the script."""
+    r = run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+             "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; " + script],
+            env={**os.environ, **env})
+    try:
+        out = json.loads(r.stdout) if r and r.stdout.strip() else []
+    except ValueError:
+        return []
+    return out if isinstance(out, list) else [out]
+
+
+def slurp(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+if WIN:
+    import ctypes
+    from ctypes import wintypes as wt
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    iphlp = ctypes.WinDLL("iphlpapi")
+    ntdll = ctypes.WinDLL("ntdll")
+
+    class ProcEntry(ctypes.Structure):
+        _fields_ = [("size", wt.DWORD), ("usage", wt.DWORD), ("pid", wt.DWORD), ("heap", ctypes.c_size_t),
+                    ("module", wt.DWORD), ("threads", wt.DWORD), ("parent", wt.DWORD), ("pri", wt.LONG),
+                    ("flags", wt.DWORD), ("exe", wt.WCHAR * 260)]
+
+    class ProcMem(ctypes.Structure):
+        _fields_ = [("cb", wt.DWORD), ("faults", wt.DWORD)] + [(f"f{i}", ctypes.c_size_t) for i in range(8)] + [("private", ctypes.c_size_t)]
+
+    class MemStatus(ctypes.Structure):
+        _fields_ = [("cb", wt.DWORD), ("load", wt.DWORD)] + [(n, ctypes.c_uint64) for n in ("total", "avail", "ptotal", "pavail", "vt", "va", "x")]
+
+    class CpuPerf(ctypes.Structure):
+        _fields_ = [("idle", ctypes.c_int64), ("kernel", ctypes.c_int64), ("user", ctypes.c_int64),
+                    ("dpc", ctypes.c_int64), ("irq", ctypes.c_int64), ("n", wt.ULONG)]
+
+    class IpOpts(ctypes.Structure):
+        _fields_ = [("ttl", ctypes.c_ubyte), ("tos", ctypes.c_ubyte), ("flags", ctypes.c_ubyte),
+                    ("size", ctypes.c_ubyte), ("data", ctypes.c_void_p)]
+
+    class EchoReply(ctypes.Structure):
+        _fields_ = [("addr", ctypes.c_ubyte * 4), ("status", wt.ULONG), ("ms", wt.ULONG), ("size", wt.USHORT),
+                    ("reserved", wt.USHORT), ("data", ctypes.c_void_p), ("opts", IpOpts)]
+
+    class IpString(ctypes.Structure):
+        pass
+    IpString._fields_ = [("next", ctypes.POINTER(IpString)), ("ip", ctypes.c_char * 16), ("mask", ctypes.c_char * 16), ("ctx", wt.DWORD)]
+
+    class NetParams(ctypes.Structure):
+        _fields_ = [("host", ctypes.c_char * 132), ("domain", ctypes.c_char * 132), ("cur", ctypes.c_void_p), ("dns", IpString)]
+
+    k32.CreateToolhelp32Snapshot.restype = k32.OpenProcess.restype = k32.GetStdHandle.restype = wt.HANDLE
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(ProcEntry)]
+    k32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(ctypes.c_uint64)] * 4
+    k32.K32GetProcessMemoryInfo.argtypes = [wt.HANDLE, ctypes.POINTER(ProcMem), wt.DWORD]
+    k32.GetTickCount64.restype = ctypes.c_uint64
+    k32.GetConsoleMode.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    k32.SetConsoleMode.argtypes = [wt.HANDLE, wt.DWORD]
+    iphlp.IcmpCreateFile.restype = wt.HANDLE
+    iphlp.IcmpCloseHandle.argtypes = [wt.HANDLE]
+    iphlp.IcmpSendEcho.argtypes = [wt.HANDLE, wt.DWORD, ctypes.c_char_p, wt.WORD, ctypes.POINTER(IpOpts), ctypes.c_void_p, wt.DWORD, wt.DWORD]
+
+    def console_mode(which, on=0, off=0):
+        """Change console flags; returns (handle, old mode), or None if it isn't a console."""
+        h, m = k32.GetStdHandle(which), wt.DWORD()
+        if not k32.GetConsoleMode(h, ctypes.byref(m)):
+            return None
+        return (h, m.value) if k32.SetConsoleMode(h, m.value & ~off | on) else None
+
+
+def dns_servers():
+    found = []
+    if WIN:
+        size = wt.ULONG(0)
+        iphlp.GetNetworkParams(None, ctypes.byref(size))
+        buf = ctypes.create_string_buffer(max(size.value, ctypes.sizeof(NetParams)))
+        if iphlp.GetNetworkParams(buf, ctypes.byref(size)) == 0:
+            node = ctypes.cast(buf, ctypes.POINTER(NetParams)).contents.dns
+            while True:
+                found.append(node.ip.decode())
+                if not node.next:
+                    break
+                node = node.next.contents
+    else:
+        found = re.findall(r"^\s*nameserver\s+(\S+)", slurp("/etc/resolv.conf"), re.M)
+    return [x for x in found if x][:3] + ["1.1.1.1"]
+
+
+KINDS = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28, "SRV": 33, "CAA": 257}
+
+
+def dns_name(b, i):
+    """Read a possibly compressed name; returns (name, next offset)."""
+    out, end, hops = [], None, 0
+    while True:
+        n = b[i]
+        if n >= 192:
+            end, hops = end or i + 2, hops + 1
+            if hops > 30:
+                raise ValueError("DNS name loops")
+            i = (n & 63) << 8 | b[i + 1]
+        elif n:
+            out.append(b[i + 1:i + 1 + n].decode("latin-1"))
+            i += n + 1
+        else:
+            return ".".join(out) + ".", end or i + 1
+
+
+def dns_parse(b):
+    """Records from a reply, written the way dig +short shows them."""
+    rows, i = [], 12
+    qd, an = struct.unpack(">HH", b[4:8])
+    for _ in range(qd):
+        i = dns_name(b, i)[1] + 4
+    for _ in range(an):
+        i = dns_name(b, i)[1]
+        kind, _, _, n = struct.unpack(">HHIH", b[i:i + 10])
+        i, d = i + 10, b[i + 10:i + 10 + n]
+        if kind == 1 and n == 4:
+            rows.append(socket.inet_ntoa(d))
+        elif kind == 28 and n == 16:
+            rows.append(str(ipaddress.IPv6Address(d)))
+        elif kind in (2, 5, 12):
+            rows.append(dns_name(b, i)[0])
+        elif kind == 15:
+            rows.append(f"{struct.unpack('>H', d[:2])[0]} {dns_name(b, i + 2)[0]}")
+        elif kind == 33:
+            rows.append("{} {} {} ".format(*struct.unpack(">HHH", d[:6])) + dns_name(b, i + 6)[0])
+        elif kind == 16:
+            parts, j = [], 0
+            while j < n:
+                parts.append('"' + d[j + 1:j + 1 + d[j]].decode("utf-8", "replace").replace('"', '\\"') + '"')
+                j += d[j] + 1
+            rows.append(" ".join(parts))
+        elif kind == 6:
+            a, j = dns_name(b, i)
+            c, j = dns_name(b, j)
+            rows.append(f"{a} {c} " + " ".join(map(str, struct.unpack(">5I", b[j:j + 20]))))
+        elif kind == 257:
+            t = d[1]
+            rows.append(f'{d[0]} {d[2:2 + t].decode("latin-1")} "{d[2 + t:].decode("latin-1")}"')
+        i += n
+    return rows
+
+
 def dig(name, kind):
-    r = subprocess.run(["dig", "+short", "+time=3", "+tries=2", name, kind],
-                       capture_output=True, text=True)
-    return [x for x in r.stdout.splitlines() if x and not x.startswith(";")]
+    """Look up DNS records without needing the dig program."""
+    try:
+        labels = [x.encode("ascii") for x in name.strip(".").split(".")]
+    except UnicodeEncodeError:
+        return []
+    if any(not 0 < len(x) < 64 for x in labels):
+        return []
+    q = b"".join(bytes([len(x)]) + x for x in labels) + b"\0" + struct.pack(">HH", KINDS[kind], 1)
+    for server in dns_servers() * 2:
+        qid = secrets.token_bytes(2)
+        msg = qid + b"\x01\0\0\x01\0\0\0\0\0\x01" + q + b"\0\0\x29\x04\xd0\0\0\0\0\0\0"
+        try:
+            v6 = ":" in server
+            with socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2)
+                s.connect((server.split("%")[0], 53, 0, scope_id(server)) if v6 else (server, 53))
+                s.send(msg)
+                while True:
+                    b = s.recv(4096)
+                    if len(b) >= 12 and b[:2] == qid and b[2] & 128:
+                        break
+            if b[2] & 2:                    # cut short: ask again over TCP
+                with socket.create_connection((server, 53), 3) as s, s.makefile("rb") as f:
+                    s.sendall(struct.pack(">H", len(msg)) + msg)
+                    b = f.read(struct.unpack(">H", f.read(2))[0])
+            if b[3] & 15 in (0, 3):         # an answer, or "no such name"
+                return dns_parse(b)
+        except (OSError, ValueError, IndexError, struct.error):
+            continue
+    return []
+
+
+def scope_id(addr):
+    try:
+        return socket.if_nametoindex(addr.split("%")[1]) if "%" in addr else 0
+    except OSError:
+        return 0
+
+
+def ping_once(ip, ttl=64, wait=1.0):
+    """One ping. Returns (address that answered, ms or None, whether it was the target)."""
+    if WIN:
+        if ":" in ip:
+            return tcp_ping(ip, wait)
+        h, opts = iphlp.IcmpCreateFile(), IpOpts(ttl, 0, 0, 0, None)
+        buf, t0 = ctypes.create_string_buffer(ctypes.sizeof(EchoReply) + 64), time.perf_counter()
+        n = iphlp.IcmpSendEcho(h, struct.unpack("=I", socket.inet_aton(ip))[0], b"kit-ping", 8, ctypes.byref(opts), buf, len(buf), int(wait * 1000))
+        ms = (time.perf_counter() - t0) * 1000
+        iphlp.IcmpCloseHandle(h)
+        r = ctypes.cast(buf, ctypes.POINTER(EchoReply)).contents
+        if not n or r.status not in (0, 11013):
+            return None, None, False
+        return ".".join(map(str, r.addr)), ms, r.status == 0
+    r = run(["ping", "-c", "1", "-W", str(max(1, round(wait))), "-t", str(ttl), ip], env={**os.environ, "LC_ALL": "C"})
+    if r is None or r.returncode and re.search("permi|not permitted|privil", r.stderr + r.stdout, re.I):
+        return tcp_ping(ip, wait) if ttl == 64 else (None, None, False)
+    m = re.search(r"time[=<]([\d.]+)", r.stdout)
+    if m and not r.returncode:
+        return ip, float(m[1]), True
+    m = re.search(r"From (?:\S+ \()?([\da-fA-F.:]+?)\)?:? ", r.stdout)
+    return (m[1] if m else None), None, False
+
+
+def tcp_ping(ip, wait):
+    """For systems where ping is missing or not allowed: time a connection instead."""
+    for port in (443, 80):
+        t0 = time.perf_counter()
+        try:
+            socket.create_connection((ip, port), wait).close()
+        except ConnectionRefusedError:
+            pass
+        except OSError:
+            continue
+        return ip, (time.perf_counter() - t0) * 1000, True
+    return None, None, False
+
+
+def resolve(host):
+    try:
+        found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        raise Fail("Couldn't find that host.")
+    return min(found, key=lambda x: x[0] != socket.AF_INET)[4][0]
+
+
+def my_addresses():
+    """(interface, address) pairs, without loopback."""
+    if WIN:
+        rows = powershell("ConvertTo-Json -Compress @(Get-NetIPAddress | Where-Object {$_.AddressState -eq 'Preferred' -and "
+                          "$_.IPAddress -notmatch '^(127\\.|::1$|fe80|169\\.254)'} | Select-Object InterfaceAlias,IPAddress)")
+        return [(r["InterfaceAlias"], r["IPAddress"]) for r in rows]
+    rows = [(name, ip) for name, ip, _ in ipv4_interfaces() if not ip.startswith("127.")]
+    for line in slurp("/proc/net/if_inet6").splitlines():
+        f = line.split()
+        if len(f) == 6 and f[3] == "00":        # global scope
+            rows.append((f[5], str(ipaddress.IPv6Address(bytes.fromhex(f[0])))))
+    return rows
+
+
+def ipv4_interfaces():
+    import fcntl
+    rows = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for _, name in socket.if_nameindex():
+            req = struct.pack("256s", name.encode()[:15])
+            try:                                # SIOCGIFADDR, SIOCGIFNETMASK
+                ip, mask = (socket.inet_ntoa(fcntl.ioctl(s, op, req)[20:24]) for op in (0x8915, 0x891B))
+            except OSError:
+                continue
+            rows.append((name, ip, bin(int(ipaddress.IPv4Address(mask))).count("1")))
+    return rows
+
+
+def home_network():
+    """(interface, my ip, prefix length, router) for the main connection."""
+    if WIN:
+        r = powershell("$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object {$_.RouteMetric + $_.InterfaceMetric} | Select-Object -First 1; "
+                       "if ($r) { $a = Get-NetIPAddress -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 | Select-Object -First 1; "
+                       "ConvertTo-Json -Compress @{dev=$r.InterfaceAlias; gw=$r.NextHop; ip=$a.IPAddress; len=$a.PrefixLength} }")
+        return (r[0]["dev"], r[0]["ip"], r[0]["len"], r[0]["gw"]) if r and r[0].get("ip") else None
+    best = None
+    for line in slurp("/proc/net/route").splitlines()[1:]:
+        f = line.split()
+        if f[1] == "00000000" and f[7] == "00000000" and (best is None or int(f[6]) < best[2]):
+            best = f[0], socket.inet_ntoa(struct.pack("=I", int(f[2], 16))), int(f[6])
+    for name, ip, n in ipv4_interfaces() if best else []:
+        if name == best[0]:
+            return name, ip, n, best[1]
+    return None
+
+
+def neighbours():
+    """ip -> MAC address for devices this PC has talked to."""
+    if WIN:
+        rows = powershell("ConvertTo-Json -Compress @(Get-NetNeighbor -AddressFamily IPv4 | Where-Object {$_.LinkLayerAddress} | Select-Object IPAddress,LinkLayerAddress)")
+        pairs = [(r["IPAddress"], r["LinkLayerAddress"].replace("-", ":").lower()) for r in rows]
+    else:
+        pairs = [(f[0], f[3]) for f in map(str.split, slurp("/proc/net/arp").splitlines()[1:]) if len(f) > 3 and f[2] != "0x0"]
+    return {ip: mac for ip, mac in pairs if mac not in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff")}
+
+
+def processes():
+    """pid -> (name, CPU seconds used, memory in bytes)."""
+    out = {}
+    if WIN:
+        snap, e = k32.CreateToolhelp32Snapshot(2, 0), ProcEntry()
+        e.size = ctypes.sizeof(e)
+        more = k32.Process32FirstW(snap, ctypes.byref(e))
+        while more:
+            cpu = mem = 0
+            h = k32.OpenProcess(0x1000, False, e.pid)       # QUERY_LIMITED_INFORMATION
+            if h:
+                a, b, kt, ut = (ctypes.c_uint64() for _ in range(4))
+                if k32.GetProcessTimes(h, *map(ctypes.byref, (a, b, kt, ut))):
+                    cpu = (kt.value + ut.value) / 1e7
+                m = ProcMem()
+                m.cb = ctypes.sizeof(m)
+                if k32.K32GetProcessMemoryInfo(h, ctypes.byref(m), m.cb):
+                    mem = m.private
+                k32.CloseHandle(h)
+            if e.pid:
+                out[e.pid] = (e.exe[:-4] if e.exe.lower().endswith(".exe") else e.exe, cpu, mem)
+            more = k32.Process32NextW(snap, ctypes.byref(e))
+        k32.CloseHandle(snap)
+        return out
+    tick, page = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        s = slurp(f"/proc/{pid}/stat")
+        if ")" in s:
+            f = s[s.rindex(")") + 2:].split()
+            out[int(pid)] = (s[s.index("(") + 1:s.rindex(")")], (int(f[11]) + int(f[12])) / tick, int(f[21]) * page)
+    return out
+
+
+def listeners():
+    """[(port, address, program, [pids])] for everything accepting connections."""
+    rows = {}
+    if WIN:
+        names = processes()
+        for r in powershell("ConvertTo-Json -Compress @(Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess)"):
+            pid = r["OwningProcess"]
+            name = names.get(pid, ("?",))[0]
+            rows.setdefault((r["LocalPort"], name), (r["LocalAddress"], set()))[1].add(pid)
+    else:
+        socks = {}
+        for path, size in (("/proc/net/tcp", 4), ("/proc/net/tcp6", 16)):
+            for line in slurp(path).splitlines()[1:]:
+                f = line.split()
+                if f[3] == "0A":                # LISTEN
+                    raw, port = f[1].split(":")
+                    b = b"".join(struct.pack("=I", int(raw[i:i + 8], 16)) for i in range(0, size * 2, 8))
+                    socks[f[9]] = (int(port, 16), str(ipaddress.ip_address(b)))
+        owner = {}
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                for fd in os.listdir(f"/proc/{pid}/fd"):
+                    m = re.fullmatch(r"socket:\[(\d+)\]", os.readlink(f"/proc/{pid}/fd/{fd}"))
+                    if m and m[1] in socks:
+                        owner.setdefault(m[1], set()).add(int(pid))
+            except OSError:                     # gone, or another user's
+                continue
+        for inode, (port, addr) in socks.items():
+            pids = owner.get(inode, set())
+            name = slurp(f"/proc/{min(pids)}/comm").strip() if pids else "?"
+            rows.setdefault((port, name), (addr, set()))[1].update(pids)
+    return [(port, addr, name, sorted(p)) for (port, name), (addr, p) in sorted(rows.items())]
+
+
+def cpu_times():
+    """[(total, idle)] with the whole CPU first, then each core."""
+    if WIN:
+        buf, got = (CpuPerf * 256)(), wt.ULONG()
+        ntdll.NtQuerySystemInformation(8, buf, ctypes.sizeof(buf), ctypes.byref(got))
+        rows = [(c.kernel + c.user, c.idle) for c in buf[:got.value // ctypes.sizeof(CpuPerf)]]
+        return [(sum(r[0] for r in rows), sum(r[1] for r in rows))] + rows
+    rows = [list(map(int, x.split()[1:9])) for x in slurp("/proc/stat").splitlines() if x.startswith("cpu")]
+    return [(sum(r), r[3] + r[4]) for r in rows]
+
+
+def memory():
+    """(total, available, swap total, swap free) in bytes."""
+    if WIN:
+        m = MemStatus()
+        m.cb = ctypes.sizeof(m)
+        k32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return m.total, m.avail, 0, 0
+    m = {k: int(v.split()[0]) * 1024 for k, v in (x.split(":") for x in slurp("/proc/meminfo").splitlines())}
+    return m["MemTotal"], m["MemAvailable"], m.get("SwapTotal", 0), m.get("SwapFree", 0)
+
+
+def uptime():
+    return k32.GetTickCount64() // 1000 if WIN else int(float(slurp("/proc/uptime").split()[0]))
+
+
+def net_bytes():
+    """Total bytes (received, sent) over real network cards."""
+    if WIN:
+        r = run(["netstat", "-e"])
+        for line in r.stdout.splitlines() if r else []:
+            n = re.findall(r"\d+", line)        # the words are translated, the numbers aren't
+            if len(n) == 2:
+                return int(n[0]), int(n[1])
+        return 0, 0
+    rows = [x.split(":") for x in slurp("/proc/net/dev").splitlines() if ":" in x]
+    real = [r[1].split() for r in rows if os.path.exists(f"/sys/class/net/{r[0].strip()}/device")]
+    v = real or [r[1].split() for r in rows if r[0].strip() != "lo"]        # containers have only virtual ones
+    return sum(int(x[0]) for x in v), sum(int(x[8]) for x in v)
+
+
+def cpu_temp():
+    best = 0
+    for d in os.listdir("/sys/class/hwmon") if os.path.isdir("/sys/class/hwmon") else []:
+        if slurp(f"/sys/class/hwmon/{d}/name").strip() in ("coretemp", "k10temp", "zenpower", "cpu_thermal"):
+            t = slurp(f"/sys/class/hwmon/{d}/temp1_input").strip()
+            best = max(best, int(t) / 1000 if t.isdigit() else 0)
+    return best
+
+
+def disk_use(path):
+    """Bytes a file or folder takes up. Stays on one drive and doesn't follow links."""
+    if not WIN:
+        r = run(["du", "-sx", "-k", "--", path])
+        if r and r.stdout.split():
+            return int(r.stdout.split()[0]) * 1024
+    try:
+        total, todo = (0, [path]) if os.path.isdir(path) else (os.lstat(path).st_size, [])
+    except OSError:
+        return 0
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        attrs = getattr(st, "st_file_attributes", 0)
+                        if attrs & 0x400:                   # a link or junction to somewhere else
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            todo.append(e.path)
+                        elif not attrs & 0x401000:          # skip OneDrive files that are only in the cloud
+                            total += st.st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def notify(title, text, bad):
+    if WIN:
+        powershell("[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]; "
+                   "$x=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(1); $t=$x.GetElementsByTagName('text'); "
+                   "[void]$t[0].AppendChild($x.CreateTextNode($env:KIT_A)); [void]$t[1].AppendChild($x.CreateTextNode($env:KIT_B)); "
+                   "$id='{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; "
+                   "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))",
+                   KIT_A=title, KIT_B=text)
+    else:
+        run(["notify-send", "-a", "kit", "-u", "critical" if bad else "normal", title, text])
+
+
+def kill_tree(p):
+    """Stop a program we started, along with anything it started."""
+    if WIN:
+        run(["taskkill", "/T", "/F", "/PID", str(p.pid)])
+    else:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+class Runner:
+    """A child process whose output is collected by a thread, so the screen never waits on it."""
+
+    def __init__(self, cmd, **kw):
+        extra = {"creationflags": NO_WINDOW} if WIN else {"start_new_session": True}
+        self.p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **extra, **kw)
+        self.q, self.dead, self.ended = queue.Queue(64), False, None
+        self.t = threading.Thread(target=self.reader, daemon=True)
+        self.t.start()
+
+    def reader(self):
+        while not self.dead:
+            b = self.p.stdout.read(65536)
+            if not b:
+                return
+            while not self.dead:                # a full queue makes a noisy program wait
+                try:
+                    self.q.put(b, timeout=.2)
+                    break
+                except queue.Full:
+                    pass
+
+    def finished(self):
+        if self.p.poll() is None:
+            return False
+        self.ended = self.ended or time.time()
+        return not self.t.is_alive() or time.time() - self.ended > 1
+
+    def read(self, limit):
+        out = b""
+        for _ in range(limit):
+            try:
+                out += self.q.get_nowait()
+            except queue.Empty:
+                break
+        return out
+
+    def stop(self):
+        self.dead = True
+        kill_tree(self.p)
+        try:
+            self.p.wait(3)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+
+
+class UnixTerm:
+    def __init__(self):
+        import termios, tty
+        self.saved = termios.tcgetattr(0)
+        tty.setraw(0)
+
+    def close(self):
+        import termios
+        termios.tcsetattr(0, termios.TCSADRAIN, self.saved)
+
+    @staticmethod
+    def write(s):
+        b = s.encode("utf-8", "replace")
+        while b:
+            b = b[os.write(1, b):]
+
+    def read(self, wait):
+        """Keys typed within `wait` seconds; '' for none, None when the terminal is gone."""
+        if not select.select([0], [], [], wait)[0]:
+            return ""
+        data = os.read(0, 65536)
+        if not data:
+            return None
+        while data.count(b"\x1b[200~") > data.count(b"\x1b[201~") or self.partial(data):
+            if not select.select([0], [], [], .5)[0]:
+                break
+            data += os.read(0, 65536)
+        return data.decode("utf-8", "replace")
+
+    @staticmethod
+    def partial(b):
+        try:
+            b.decode()
+            return False
+        except UnicodeDecodeError as e:
+            return e.end == len(b) and "unexpected end" in e.reason
+
+
+class WinTerm:
+    """Raw console input. Asking for VT input makes Windows send the same key codes as Linux."""
+
+    def __init__(self):
+        self.i = console_mode(-10, on=0x200, off=0x7 | 0x40)    # no line editing, echo, Ctrl+C trap or mouse select
+        self.o = console_mode(-11, on=0x5)
+        if not self.i or not self.o:
+            self.close()
+            raise Fail("This console is too old. Try Windows Terminal, free in the Microsoft Store.")
+
+        class Key(ctypes.Structure):
+            _fields_ = [("type", wt.WORD), ("pad", wt.WORD), ("down", wt.BOOL), ("repeat", wt.WORD), ("vk", wt.WORD),
+                        ("scan", wt.WORD), ("ch", wt.WORD), ("ctrl", wt.DWORD)]
+        self.recs = (Key * 512)()
+        k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        k32.ReadConsoleInputW.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
+
+    def close(self):
+        for saved in (self.i, self.o):
+            if saved:
+                k32.SetConsoleMode(*saved)
+
+    @staticmethod
+    def write(s):
+        sys.stdout.write(s)
+        sys.stdout.flush()
+
+    def grab(self, wait):
+        if k32.WaitForSingleObject(self.i[0], int(wait * 1000)) != 0:
+            return b""
+        n, out = wt.DWORD(), b""
+        if not k32.ReadConsoleInputW(self.i[0], self.recs, 512, ctypes.byref(n)):
+            return None
+        for r in self.recs[:n.value]:
+            if r.type == 1 and r.ch and (r.down or r.vk == 0x12):       # Alt+numpad arrives when Alt is let go
+                out += struct.pack("<H", r.ch) * max(1, r.repeat)
+        return out
+
+    def read(self, wait):
+        data = self.grab(wait)
+        if not data:
+            return None if data is None else ""
+        a, b = ("\x1b[200~".encode("utf-16-le"), "\x1b[201~".encode("utf-16-le"))
+        while more := self.grab(.5 if data.count(a) > data.count(b) else .004 if data[-2:] == b"\x1b\0" or len(data) > 40 else 0):
+            data += more
+        return data.decode("utf-16-le", "replace")
 
 
 # ───────────────────────────── network tools ─────────────────────────────
 @tool("ping", "Network", "live latency graph", ("host", None), ("how many", "12"), alias=("latency",))
 def t_ping(host, count):
     host, n = host_of(host), number(count, "Count", 1, 10000)
-    head(f"ping {host}")
-    p = subprocess.Popen(["ping", "-O", "-c", str(n), "-i", "0.5", host], stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, env={**os.environ, "LC_ALL": "C"})
-    ms, sent, room, other = [], 0, max(10, columns() - 24), ""
-    for line in p.stdout:
-        m = re.search(r"time[=<]([\d.]+) ms", line)
-        if m:
-            v = float(m[1])
+    ip = resolve(host)
+    head(f"ping {host}" + (f" ({ip})" if ip != host else ""))
+    ms, room = [], max(10, columns() - 24)
+    for i in range(1, n + 1):
+        t0 = time.time()
+        _, v, ok = ping_once(ip)
+        if ok and v is not None:
             ms.append(v)
-            sent += 1
             c = GREEN if v < 50 else YELLOW if v < 120 else RED
-            top = max(60, max(ms))
-            say(f"  {fg(DIM, str(sent).rjust(3))} {fg(c, f'{v:8.1f} ms')}  {bar(v / top, room, c)}")
-        elif "no answer" in line or "Unreachable" in line:
-            sent += 1
-            say(f"  {fg(DIM, str(sent).rjust(3))} {fg(RED, '    lost   ')}  {fg(RED, '×')}")
-        elif not line.startswith(("PING", "---")) and "packets transmitted" not in line and line.strip():
-            other = line.strip()
-    p.wait()
+            say(f"  {fg(DIM, str(i).rjust(3))} {fg(c, f'{v:8.1f} ms')}  {bar(v / max(60, max(ms)), room, c)}")
+        else:
+            say(f"  {fg(DIM, str(i).rjust(3))} {fg(RED, '    lost   ')}  {fg(RED, '×')}")
+        if i < n:
+            time.sleep(max(0, .5 - (time.time() - t0)))
     if not ms:
-        raise Fail(clean(other) if other.startswith("ping") else "No replies. It may be down or blocking ping.")
+        raise Fail("No replies. It may be down or blocking ping.")
     jit = sum(abs(a - b) for a, b in zip(ms, ms[1:])) / max(1, len(ms) - 1)
     say()
     kv("best / avg", f"{min(ms):.1f} / {sum(ms) / len(ms):.1f} ms", GREEN)
     kv("worst", f"{max(ms):.1f} ms")
     kv("jitter", f"{jit:.1f} ms")
-    lost = n - len(ms)
-    kv("lost", f"{lost} of {n}", RED if lost else GREEN)
+    kv("lost", f"{n - len(ms)} of {n}", RED if len(ms) < n else GREEN)
 
 
 @tool("dns", "Network", "A, AAAA, MX, TXT, NS records", ("domain", None), alias=("dig", "records"))
@@ -266,10 +882,8 @@ def t_dns(domain):
 @tool("ip", "Network", "your local and public IP", alias=("myip",))
 def t_ip():
     head("Your addresses")
-    for i in json.loads(subprocess.run(["ip", "-j", "addr"], capture_output=True, text=True).stdout or "[]"):
-        for a in i.get("addr_info", []):
-            if a.get("scope") == "global":
-                kv(i["ifname"], a["local"])
+    for name, addr in my_addresses():
+        kv(name, addr)
     try:
         _, _, r = fetch("https://one.one.one.one/cdn-cgi/trace")
         info = dict(x.split("=", 1) for x in r.read(4000).decode().splitlines() if "=" in x)
@@ -404,10 +1018,10 @@ def t_domain(domain):
             label = {"registration": "registered", "expiration": "expires",
                      "last changed": "updated"}.get(ev.get("eventAction"))
             if label:
-                t = dt.datetime.fromisoformat(ev["eventDate"])
+                t = dt.datetime.fromisoformat(re.sub(r"\.\d+", "", ev["eventDate"]).replace("Z", "+00:00"))
                 t = t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
                 secs = t.timestamp() - time.time()
-                kv(label, f"{t:%b %-d %Y}  ({ago(secs)})", left_color(secs) if label == "expires" else CREAM)
+                kv(label, f"{stamp(t, '%b %-d %Y')}  ({ago(secs)})", left_color(secs) if label == "expires" else CREAM)
         kv("nameservers", ", ".join(n.get("ldhName", "").lower() for n in data.get("nameservers", [])) or "none")
         kv("status", ", ".join(data.get("status", [])) or "none", DIM)
     else:
@@ -475,31 +1089,57 @@ def t_redirects(url):
 
 @tool("timing", "Websites", "what makes a site slow", ("url", None), alias=("slow", "perf"))
 def t_timing(url):
-    url = url_of(url)
-    f = "%{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{size_download} %{http_code}"
-    r = subprocess.run(["curl", "-sS", "-g", "-m", "30", "-o", "/dev/null", "-w", f, "--url", url],
-                       capture_output=True, text=True)
-    if r.returncode:
-        raise Fail(clean(r.stderr.strip()))
-    dns, con, tls, first, total, got, code = map(float, r.stdout.split())
-    head(f"{urllib.parse.urlsplit(url).hostname}  HTTP {int(code)}")
-    tls = max(tls, con)
-    steps = [("DNS lookup", 0, dns, CYAN), ("connect", dns, con, BLUE), ("TLS", con, tls, PURPLE),
-             ("server think", tls, first, ORANGE), ("download", first, total, GREEN)]
+    u = urllib.parse.urlsplit(url_of(url))
+    tls_on, marks = u.scheme == "https", [time.perf_counter()]
+    mark = lambda: marks.append(time.perf_counter())
+    port = u.port or (443 if tls_on else 80)
+    found = socket.getaddrinfo(u.hostname, port, type=socket.SOCK_STREAM)
+    mark()
+    s = None
+    for fam, kind, proto, _, addr in found:
+        try:
+            s = socket.socket(fam, kind, proto)
+            s.settimeout(10)
+            s.connect(addr)
+            break
+        except OSError:
+            s.close()
+            s = None
+    if not s:
+        raise Fail("Couldn't connect to that site.")
+    mark()
+    if tls_on:
+        s = ssl.create_default_context().wrap_socket(s, server_hostname=u.hostname)
+    mark()
+    c = http.client.HTTPConnection(u.hostname, port, timeout=30)
+    c.sock, got = s, 0
+    c.putrequest("GET", (u.path or "/") + ("?" + u.query if u.query else ""), skip_host=True)
+    for k, v in {"Host": u.netloc.rpartition("@")[2], "Connection": "close", **UA}.items():
+        c.putheader(k, v)
+    c.endheaders()
+    r = c.getresponse()
+    mark()
+    while b := r.read(65536):
+        got += len(b)
+    mark()
+    total = marks[-1] - marks[0]
+    head(f"{u.hostname}  HTTP {r.status}")
+    steps = [(n, a - marks[0], b - marks[0], c) for n, a, b, c in zip(
+        ("DNS lookup", "connect", "TLS", "server think", "download"), marks, marks[1:], (CYAN, BLUE, PURPLE, ORANGE, GREEN))]
     room = max(10, columns() - 32)
     for name, a, b, c in steps:
-        x, n = int(a / total * room), max(1, round((b - a) / total * room))
+        x, n = min(room - 1, int(a / total * room)), max(1, round((b - a) / total * room))
         say(f"  {fg(DIM, name.ljust(13))}{fg(c, f'{(b - a) * 1000:7.0f} ms')}  {' ' * x}{fg(c, '█' * min(n, room - x))}")
     say()
     kv("total", f"{total * 1000:.0f} ms for {size(got)}", GREEN if total < 0.6 else YELLOW if total < 2 else RED)
     kv("slowest part", max(steps, key=lambda s: s[2] - s[1])[0])
-    if 300 <= code < 400:
+    if 300 <= r.status < 400:
         kv("note", "this address redirects; try the final one (kit redirects)", YELLOW)
 
 
 @tool("watch", "Websites", "alert me when a site goes down", ("url", None), ("check every (seconds)", "30"))
 def t_watch(url, every):
-    url, every, was, since = url_of(url), number(every, "Seconds", 5, 86400), None, time.time()
+    url, every, was = url_of(url), number(every, "Seconds", 5, 86400), None
     name = urllib.parse.urlsplit(url).hostname
     head(f"Watching {name} every {every}s")
     while True:
@@ -510,12 +1150,11 @@ def t_watch(url, every):
         except OSError as e:
             up, note = False, str(getattr(e, "reason", e))
         ms = (time.time() - t0) * 1000
-        say(f"  {fg(DIM, dt.datetime.now().strftime('%-I:%M:%S %p').rjust(11))}  "
+        say(f"  {fg(DIM, clock().rjust(11))}  "
             + (fg(GREEN, "● up  ") if up else fg(RED, "● DOWN")) + f"  {fg(CREAM, clean(note))}  {fg(DIM, f'{ms:.0f} ms')}")
         if (was is None and not up) or (was is not None and was != up):
             msg = f"{name} is {'back up' if up else 'DOWN'}"
-            if shutil.which("notify-send"):
-                subprocess.run(["notify-send", "-a", "kit", "-u", "normal" if up else "critical", msg, clean(note)])
+            notify(msg, clean(note), not up)
             say(fg(GREEN if up else RED, f"  → {msg}", True))
         was = up
         time.sleep(every)
@@ -656,13 +1295,13 @@ def t_time(s):
             d = dt.datetime.fromtimestamp(v / 1000 if abs(v) > 1e11 else v).astimezone()
         else:
             try:
-                d = dt.datetime.fromisoformat(s).astimezone()
+                d = dt.datetime.fromisoformat(re.sub("[zZ]$", "+00:00", s)).astimezone()
             except ValueError:
                 d = dt.datetime.strptime(s.upper(), "%Y-%m-%d %I:%M %p").astimezone()
     except (ValueError, OverflowError, OSError):
         raise Fail("Try 1766361600, 2026-12-25, or 2026-12-25 5:30 PM")
     kv("local", when(d), GREEN)
-    kv("UTC", d.astimezone(dt.timezone.utc).strftime("%a %b %-d %Y, %-I:%M:%S %p"))
+    kv("UTC", stamp(d.astimezone(dt.timezone.utc), "%a %b %-d %Y, %-I:%M:%S %p"))
     kv("unix", int(d.timestamp()))
     kv("milliseconds", int(d.timestamp() * 1000))
     kv("ISO", d.isoformat(timespec="seconds"))
@@ -715,24 +1354,11 @@ def t_color(s):
 
 
 # ───────────────────────────── PC tools ─────────────────────────────
-def listeners():
-    out = subprocess.run(["ss", "-Hltnp"], capture_output=True, text=True).stdout
-    rows = {}
-    for line in out.splitlines():
-        f = line.split(None, 5)
-        if len(f) < 4:
-            continue
-        addr, _, port = f[3].rpartition(":")
-        who = re.findall(r'\("([^"]+)",pid=(\d+)', f[5] if len(f) > 5 else "")
-        rows.setdefault((int(port), who[0][0] if who else "?"), (addr, set()))[1].update(int(p) for _, p in who)
-    return [(port, addr, name, sorted(p)) for (port, name), (addr, p) in sorted(rows.items())]
-
-
 def show_ports(rows):
     for port, addr, name, pids in rows:
-        pub = addr in ("0.0.0.0", "*", "[::]")
+        pub = addr in ("0.0.0.0", "::")
         say(f"  {fg(CREAM, str(port).ljust(7), True)}{fg(CYAN, clean(name).ljust(18))}"
-            f"{fg(DIM, ('pid ' + ','.join(map(str, pids)) if pids else 'other user').ljust(18))}"
+            f"{fg(DIM, ('pid ' + ','.join(map(str, pids)) if pids else 'system or other user').ljust(24))}"
             + fg(YELLOW if pub else DIM, "all networks" if pub else addr))
 
 
@@ -756,9 +1382,9 @@ def t_killport(p):
         say(fg(GREEN, f"Nothing is using port {n}."))
         return
     show_ports(rows)
-    pids = sorted({x for r in rows for x in r[3]})
+    pids = sorted({x for r in rows for x in r[3]} - {0, 4})       # 0 and 4 are Windows itself
     if not pids:
-        raise Fail("That belongs to another user, so you'd need sudo.")
+        raise Fail("That belongs to the system or another user, so you'd need admin rights.")
     if input(fg(YELLOW, "Stop it? [y/N] ")).strip().lower() != "y":
         say("Left it alone.")
         return
@@ -777,51 +1403,48 @@ def t_killport(p):
     raise Fail(f"Asked it to stop, but it's still on port {n}.")
 
 
-def cpu_times():
-    with open("/proc/stat") as f:
-        rows = [list(map(int, x.split()[1:9])) for x in f if x.startswith("cpu")]
-    return [(sum(r), r[3] + r[4]) for r in rows]
-
-
 @tool("sys", "Your PC", "CPU, RAM, disk, top apps", alias=("ram", "cpu", "disk"))
 def t_sys():
     a = cpu_times()
     time.sleep(0.6)
     use = [1 - (i2 - i1) / max(1, t2 - t1) for (t1, i1), (t2, i2) in zip(a, cpu_times())]
-    with open("/proc/meminfo") as f:
-        mem = {k: int(v.split()[0]) * 1024 for k, v in (x.split(":") for x in f)}
+    total, avail, stotal, sfree = memory()
     room = max(10, min(50, columns() - 44))
     hot = lambda x: GREEN if x < .6 else YELLOW if x < .85 else RED
 
     def row(name, frac, note):
         say(f"  {fg(DIM, name.ljust(8))}{bar(frac, room, hot(frac))} {fg(hot(frac), f'{frac * 100:3.0f}%')}  {fg(DIM, note)}")
     head(socket.gethostname())
+    kv("system", system_name(), w=8)
     row("CPU", use[0], f"{len(use) - 1} threads")
-    say("  " + fg(DIM, "cores   ") + "".join(fg(hot(u), "▁▂▃▄▅▆▇█"[min(7, int(u * 8))]) for u in use[1:]))
-    used = mem["MemTotal"] - mem["MemAvailable"]
-    row("RAM", used / mem["MemTotal"], f"{size(used)} of {size(mem['MemTotal'])}")
-    if mem["SwapTotal"]:
-        s = mem["SwapTotal"] - mem["SwapFree"]
-        row("swap", s / mem["SwapTotal"], f"{size(s)} of {size(mem['SwapTotal'])}")
+    say("  " + fg(DIM, "cores   ") + "".join(fg(hot(u), "▁▂▃▄▅▆▇█"[max(0, min(7, int(u * 8)))]) for u in use[1:]))
+    row("RAM", 1 - avail / total, f"{size(total - avail)} of {size(total)}")
+    if stotal:
+        row("swap", 1 - sfree / stotal, f"{size(stotal - sfree)} of {size(stotal)}")
     d = shutil.disk_usage(os.path.expanduser("~"))
     row("disk", d.used / d.total, f"{size(d.free)} free")
-    with open("/proc/uptime") as f:
-        up = int(float(f.read().split()[0]))
+    up = uptime()
     kv("uptime", f"{up // 86400}d {up % 86400 // 3600}h {up % 3600 // 60}m", w=8)
     say()
     head("Your apps using the most memory")
     tot = {}
-    for pid in filter(str.isdigit, os.listdir("/proc")):
-        try:                    # PSS splits shared memory fairly; RSS would count it many times
-            with open(f"/proc/{pid}/smaps_rollup") as f:
-                kb = int(re.search(r"^Pss:\s+(\d+)", f.read(), re.M)[1])
-            with open(f"/proc/{pid}/comm") as f:
-                n = f.read().strip()
-        except (OSError, TypeError):
-            continue
-        tot[n] = tot.get(n, 0) + kb * 1024
+    for pid, (name, _, mem) in processes().items():
+        if not WIN:             # PSS splits shared memory fairly; plain RSS would count it many times
+            m = re.search(r"^Pss:\s+(\d+)", slurp(f"/proc/{pid}/smaps_rollup"), re.M)
+            mem = int(m[1]) * 1024 if m else 0
+        tot[name] = tot.get(name, 0) + mem
     for n, r in sorted(tot.items(), key=lambda x: -x[1])[:6]:
-        kv(clean(n)[:18], size(r), w=20)
+        if r:
+            kv(clean(n)[:18], size(r), w=20)
+
+
+def system_name():
+    import platform
+    if WIN:
+        v = sys.getwindowsversion()
+        return f"Windows {'11' if v.build >= 22000 else '10'} (build {v.build})" if v.product_type == 1 else f"Windows Server (build {v.build})"
+    m = re.search(r'^PRETTY_NAME="?([^"\n]+)', slurp("/etc/os-release"), re.M)
+    return f"{m[1] if m else 'Linux'}, kernel {platform.release()}"
 
 
 @tool("big", "Your PC", "biggest things in a folder", ("folder", "~"), alias=("du", "space"))
@@ -830,30 +1453,31 @@ def t_big(path):
     if not os.path.isdir(path):
         raise Fail("That folder doesn't exist.")
     head(path)
-    out = subprocess.run(["du", "-xa", "-B1", "-d1", "-0", "--", path], capture_output=True).stdout
-    rows = [(int(n), p) for n, p in (x.split("\t", 1) for x in out.decode(errors="replace").split("\0") if x)]
-    total = next((n for n, p in rows if p == path), 0)
-    rows = sorted((r for r in rows if r[1] != path), reverse=True)[:18]
-    for n, p in rows:
+    names = [e.path for e in os.scandir(path) if not e.is_symlink()]
+    with cf.ThreadPoolExecutor(4) as ex:
+        rows = sorted(zip(ex.map(disk_use, names), names), reverse=True)
+    for n, p in rows[:18]:
         say(f"  {fg(YELLOW, size(n).rjust(9))}  {bar(n / max(1, rows[0][0]), 16, ORANGE)}  "
             + fg(CREAM, clean(os.path.basename(p)) + ("/" if os.path.isdir(p) else "")))
-    kv("total", size(total), GREEN, 8)
+    kv("total", size(sum(n for n, _ in rows)), GREEN, 8)
 
 
 @tool("repos", "Your PC", "status of all my git repos", ("folder", "~"), alias=("git",))
 def t_repos(root):
     root, found = os.path.realpath(os.path.expanduser(root)), []
+    if not shutil.which("git"):
+        raise Fail("This one needs git installed.")
     skip = {"node_modules", "target", "build", "dist", "vendor", "__pycache__"}
     for d, subs, files in os.walk(root):
         if ".git" in subs or ".git" in files:
             found.append(d)
-        depth = d[len(root):].count("/")
+        depth = d[len(root):].count(os.sep)
         subs[:] = [] if depth >= 4 else [s for s in subs if s not in skip and not s.startswith(".")]
 
     def check(d):
         try:
             r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", d, "status", "--porcelain=v2", "--branch"],
-                               capture_output=True, text=True, errors="replace", timeout=20,
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=20, creationflags=NO_WINDOW,
                                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
         except subprocess.TimeoutExpired:
             return d, None
@@ -875,6 +1499,245 @@ def t_repos(root):
                 note.append(fg(PURPLE, f"↓{ab[2]} to pull"))
             say(f"  {fg(YELLOW if n else GREEN, '●')} {fg(CREAM, name)}{fg(DIM, clean(br[1] if br else '?')[:16].ljust(17))}"
                 + "  ".join(note))
+
+
+# ───────────────────────────── GitHub ─────────────────────────────
+GREENS = [(45, 44, 54), (14, 88, 48), (0, 125, 60), (40, 175, 75), (90, 225, 115)]
+TOKEN_CACHE = []
+
+
+def gh_token():
+    """Your GitHub login, borrowed from the gh program. Only ever sent to api.github.com."""
+    if not TOKEN_CACHE:
+        t = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if not t:
+            r = run(["gh", "auth", "token"])
+            t = r.stdout.strip() if r and not r.returncode else ""
+        TOKEN_CACHE.append(t)
+    return TOKEN_CACHE[0]
+
+
+def gh_api(path, body=None, missing="GitHub doesn't have that."):
+    url = "https://api.github.com/" + path
+    hs = {**UA, "Accept": "application/vnd.github+json"}
+    if gh_token():
+        hs["Authorization"] = "Bearer " + gh_token()
+    data = json.dumps(body).encode() if body else None
+    for _ in range(4):
+        try:
+            r = urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url, data, hs), timeout=20)
+        except urllib.error.HTTPError as e:
+            r = e
+        if r.status not in (301, 302, 307, 308):
+            break
+        url = r.headers.get("Location", "")         # a renamed repo; never carry the login elsewhere
+        if not url.startswith("https://api.github.com/"):
+            raise Fail("GitHub sent an unexpected redirect.")
+    if r.status == 404:
+        raise Fail(missing)
+    if r.status == 401:
+        raise Fail("GitHub didn't accept your login. Try: gh auth login")
+    if r.status in (403, 429):
+        raise Fail("GitHub's hourly limit is used up." + ("" if gh_token() else " Signing in with  gh auth login  raises it a lot."))
+    if r.status >= 400:
+        raise Fail(f"GitHub answered with an error ({r.status}).")
+    return json.loads(r.read())
+
+
+def gh_who(name):
+    """(username, is it you) from what was typed; blank means you."""
+    name = name.strip().lstrip("@").rstrip("/").split("/")[-1]
+    if name:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", name):
+            raise Fail("That isn't a valid GitHub username.")
+        mine = gh_api("user")["login"] if gh_token() else ""
+        return name, name.lower() == mine.lower()
+    if not gh_token():
+        raise Fail("I don't know who you are yet. Sign in with  gh auth login  or type a username.")
+    return gh_api("user")["login"], True
+
+
+def gh_days(user):
+    """[(date, count, level 0-4)] for the last year."""
+    if gh_token():
+        q = "query($u:String!){user(login:$u){contributionsCollection{contributionCalendar{weeks{contributionDays{date contributionCount contributionLevel}}}}}}"
+        u = (gh_api("graphql", {"query": q, "variables": {"u": user}}).get("data") or {}).get("user")
+        if u:
+            lv = {"NONE": 0, "FIRST_QUARTILE": 1, "SECOND_QUARTILE": 2, "THIRD_QUARTILE": 3, "FOURTH_QUARTILE": 4}
+            return [(d["date"], d["contributionCount"], lv.get(d["contributionLevel"], 0))
+                    for w in u["contributionsCollection"]["contributionCalendar"]["weeks"] for d in w["contributionDays"]]
+    status, _, r = fetch(f"https://github.com/users/{user}/contributions")      # the public graph, no login needed
+    page = r.read(3_000_000).decode("utf-8", "replace") if status == 200 else ""
+    tips = {i: int(n.replace(",", "")) for i, n in re.findall(r'<tool-tip[^>]*\bfor="([^"]+)"[^>]*>\s*([\d,]+) contribution', page)}
+    days = []
+    for td in re.findall(r"<td[^>]*data-date=[^>]*>", page):
+        a = dict(re.findall(r'([\w-]+)="([^"]*)"', td))
+        days.append((a["data-date"], tips.get(a.get("id"), 0), min(4, int(a.get("data-level", 0)))))
+    return sorted(days)
+
+
+def show_graph(days):
+    if not days:
+        return
+    first = dt.date.fromisoformat(days[0][0])
+    start = first - dt.timedelta(days=(first.weekday() + 1) % 7)        # weeks begin on Sunday
+    grid = {}
+    for d, n, lv in days:
+        i = (dt.date.fromisoformat(d) - start).days
+        grid[i // 7, i % 7] = lv
+    weeks = max(w for w, _ in grid) + 1
+    step = 2 if columns() - 8 >= weeks * 2 else 1
+    lo = max(0, weeks - (columns() - 8) // step)
+    months, last = [" "] * ((weeks - lo) * step + 4), None
+    for w in range(lo, weeks):
+        m = (start + dt.timedelta(days=w * 7)).strftime("%b")
+        x = (w - lo) * step
+        if m != last and (last is None or months[max(0, x - 1)] == " "):
+            months[x:x + 3] = m
+        last = m
+    say("      " + fg(DIM, "".join(months).rstrip()))
+    for y in range(7):
+        say("  " + fg(DIM, ("", "Mon", "", "Wed", "", "Fri", "")[y].ljust(4))
+            + "".join((fg(GREENS[grid[w, y]], "■") if (w, y) in grid else " ") + " " * (step - 1) for w in range(lo, weeks)))
+    run_, best, cur = 0, 0, 0
+    for _, n, _ in days:
+        run_ = run_ + 1 if n else 0
+        best = max(best, run_)
+    for i, (_, n, _) in enumerate(reversed(days)):
+        if n:
+            cur += 1
+        elif i:                                 # today can still be empty without ending a streak
+            break
+    top = max(days, key=lambda x: x[1])
+    say("  " + fg(DIM, "    less ") + "".join(fg(c, "■ ") for c in GREENS) + fg(DIM, "more"))
+    say()
+    kv("this year", f"{sum(n for _, n, _ in days):,} contributions", GREEN)
+    kv("streak", f"{cur} days now, {best} days best")
+    if top[1]:
+        kv("best day", f"{top[1]} on {stamp(dt.date.fromisoformat(top[0]), '%b %-d %Y')}")
+
+
+def gh_ago(s):
+    return ago(dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() - time.time()) if s else "never"
+
+
+def show_repos(repos):
+    room = max(16, columns() - 58)
+    for r in repos:
+        tag = fg(YELLOW, "private") if r.get("private") else fg(DIM, "fork   ") if r.get("fork") else fg(GREEN, "public ")
+        say(f"  {tag}  {fg(CREAM, clean(r['name'])[:28].ljust(29), True)}{fg(YELLOW, ('★ ' + format(r['stargazers_count'], ',')).ljust(10))}"
+            f"{fg(CYAN, clean(r.get('language') or '-')[:12].ljust(13))}{fg(DIM, gh_ago(r.get('pushed_at')))}")
+        if r.get("description"):
+            say("           " + fg(DIM, clean(r["description"])[:room + 40]))
+
+
+def gh_repos(user, me, limit=1000):
+    out = []
+    for page in range(1, limit // 100 + 1):
+        got = gh_api(("user/repos?affiliation=owner&" if me else f"users/{user}/repos?") + f"sort=pushed&per_page=100&page={page}",
+                     missing=f"There's no GitHub user called {user}.")
+        out += got
+        if len(got) < 100:
+            break
+    return out
+
+
+@tool("github", "GitHub", "profile and contribution graph", ("username, blank for you", ""), alias=("gh", "contributions", "user"))
+def t_github(name):
+    user, me = gh_who(name)
+    u = gh_api("users/" + user, missing=f"There's no GitHub user called {user}.")
+    head(f"{u.get('name') or u['login']}  @{u['login']}")
+    if u.get("bio"):
+        say("  " + fg(DIM, clean(u["bio"])))
+    kv("followers", f"{u['followers']:,}  (following {u['following']:,})")
+    for k, lab in (("location", "from"), ("company", "works at"), ("blog", "website")):
+        if u.get(k):
+            kv(lab, u[k])
+    kv("joined", gh_ago(u["created_at"]))
+    say()
+    if u.get("type") == "User":
+        show_graph(gh_days(u["login"]))
+        say()
+    repos = gh_repos(user, me)
+    own = [r for r in repos if not r.get("fork")]
+    head(f"{len(repos)} repos, {sum(r['stargazers_count'] for r in own):,} stars" + (" (private ones only show to you)" if me else ""))
+    langs = {}
+    for r in own:
+        if r.get("language"):
+            langs[r["language"]] = langs.get(r["language"], 0) + 1
+    if langs:
+        kv("languages", ", ".join(f"{k} {n}" for k, n in sorted(langs.items(), key=lambda x: -x[1])[:6]))
+    show_repos(sorted(own, key=lambda r: (-r["stargazers_count"], r["name"]))[:6])
+
+
+@tool("ghrepos", "GitHub", "list all of someone's repos", ("username, blank for you", ""), alias=("myrepos",))
+def t_ghrepos(name):
+    user, me = gh_who(name)
+    repos = gh_repos(user, me)
+    head(f"{user}: {len(repos)} repos, newest first")
+    show_repos(repos)
+
+
+@tool("repo", "GitHub", "look up any repo", ("owner/name, or a link", None))
+def t_repo(s):
+    s = re.sub(r"^(https?://)?(www\.)?github\.com/|^git@github\.com:", "", s.strip())
+    m = re.match(r"([A-Za-z0-9-]+)/([\w.-]+?)(\.git)?(?:[/?#].*)?$", s)
+    if not m or m[2] in (".", ".."):
+        raise Fail("Type it like  torvalds/linux  or paste a GitHub link.")
+    path = f"repos/{m[1]}/{m[2]}"
+    r = gh_api(path, missing="No repo there, or it's private and you can't see it.")
+    head(r["full_name"])
+    if r.get("description"):
+        say("  " + fg(DIM, clean(r["description"])))
+    kv("stars", f"{r['stargazers_count']:,}", YELLOW)
+    kv("forks", f"{r['forks_count']:,}")
+    kv("open issues", f"{r['open_issues_count']:,} (including pull requests)")
+    kv("license", (r.get("license") or {}).get("name") or "none")
+    kv("created", gh_ago(r["created_at"]))
+    kv("last push", gh_ago(r["pushed_at"]))
+    if r.get("homepage"):
+        kv("website", r["homepage"])
+    kv("link", r["html_url"], BLUE)
+
+    def quiet(p):
+        try:
+            return gh_api(p)
+        except (Fail, ValueError, OSError):
+            return None
+    with cf.ThreadPoolExecutor(4) as ex:
+        langs, people, commits, rel = ex.map(quiet, (path + "/languages", path + "/contributors?per_page=8", path + "/commits?per_page=6", path + "/releases/latest"))
+    if rel:
+        kv("latest release", f"{rel['tag_name']}, {gh_ago(rel['published_at'])}", GREEN, 16)
+    if langs:
+        say()
+        head("Languages")
+        tot = sum(langs.values())
+        for (k, n), c in zip(list(langs.items())[:6], (ORANGE, CYAN, PURPLE, GREEN, YELLOW, PINK)):
+            say(f"  {fg(DIM, clean(k)[:14].ljust(15))}{bar(n / tot, 24, c)} {fg(c, f'{n / tot * 100:4.1f}%')}")
+    if people:
+        say()
+        head("Top contributors")
+        for p in people:
+            kv(str(p.get("contributions", "")), p.get("login", "?"), w=8)
+    if commits:
+        say()
+        head("Latest commits")
+        for c in commits:
+            say(f"  {fg(YELLOW, c['sha'][:7])}  {fg(CREAM, clean((c['commit']['message'].splitlines() or [''])[0])[:70])}  "
+                f"{fg(DIM, clean(c['commit']['author']['name']) + ', ' + gh_ago(c['commit']['author']['date']))}")
+
+
+@tool("ghfind", "GitHub", "search all of GitHub for repos", ("what to look for", None), alias=("ghsearch",))
+def t_ghfind(q):
+    d = gh_api("search/repositories?per_page=15&q=" + urllib.parse.quote(q))
+    head(f"{d['total_count']:,} repos match")
+    for r in d["items"]:
+        r["name"] = r["full_name"]
+    room = max(30, columns() - 14)
+    for r in d["items"]:
+        say(f"  {fg(YELLOW, ('★ ' + format(r['stargazers_count'], ',')).ljust(11))}{fg(CREAM, clean(r['name']), True)}  {fg(CYAN, clean(r.get('language') or ''))}")
+        if r.get("description"):
+            say("             " + fg(DIM, clean(r["description"])[:room]))
 
 
 # ───────────────────────────── minecraft ─────────────────────────────
@@ -956,35 +1819,25 @@ def t_mc(server):
 @tool("trace", "Network", "every hop between you and a host", ("host", None), alias=("traceroute",))
 def t_trace(host):
     host = host_of(host)
-    head(f"Route to {host}")
-
-    def ping(target, *extra):
-        out = subprocess.run(["ping", "-n", "-c", "1", "-W", "1", *extra, target], capture_output=True, text=True,
-                             env={**os.environ, "LC_ALL": "C"})
-        if out.returncode == 2:
-            raise Fail("Couldn't find that host.")
-        return out.stdout
+    ip = resolve(host)
+    if ":" in ip:
+        raise Fail("Trace only works with IPv4 addresses for now.")
+    if not WIN and not shutil.which("ping"):
+        raise Fail("Trace needs the ping program. It's usually in a package called iputils or iputils-ping.")
+    head(f"Route to {host} ({ip})")
 
     def hop(ttl):
-        out = ping(host, "-t", str(ttl))
-        m = re.search(r"bytes from ([\w.:]+?):? .*time[=<]([\d.]+)", out)
-        if m:
-            return m[1], float(m[2]), True
-        m = re.search(r"From ([\w.:]+?):? ", out)
-        if not m:
-            return None, None, False
-        t = re.search(r"time[=<]([\d.]+)", ping(m[1]))
-        return m[1], float(t[1]) if t else None, False
+        addr, ms, end = ping_once(ip, ttl)
+        if addr and ms is None:
+            ms = ping_once(addr)[1]
+        ptr = dig(".".join(reversed(addr.split("."))) + ".in-addr.arpa", "PTR") if addr and "." in addr else []
+        return addr, ms, end, clean(ptr[0].rstrip(".")) if ptr else ""
     with cf.ThreadPoolExecutor(8) as ex:
         for lo in range(1, 31, 8):
-            for ttl, (ip, ms, end) in enumerate(ex.map(hop, range(lo, min(lo + 8, 31))), lo):
-                name = ""
-                if ip:
-                    ptr = dig(".".join(reversed(ip.split("."))) + ".in-addr.arpa", "PTR") if ":" not in ip else []
-                    name = clean(ptr[0].rstrip(".")) if ptr else ""
+            for ttl, (addr, ms, end, name) in enumerate(ex.map(hop, range(lo, min(lo + 8, 31))), lo):
                 c = DIM if ms is None else GREEN if ms < 50 else YELLOW if ms < 120 else RED
                 t = "       ?   " if ms is None else f"{ms:8.1f} ms"
-                say(f"  {fg(DIM, str(ttl).rjust(2))} {fg(c, t)}  {fg(CREAM, (ip or 'no reply').ljust(17))}{fg(DIM, name)}")
+                say(f"  {fg(DIM, str(ttl).rjust(2))} {fg(c, t)}  {fg(CREAM, (addr or 'no reply').ljust(17))}{fg(DIM, name)}")
                 if end:
                     return
     say(fg(YELLOW, "  Never got a reply from the host itself. It may block ping."))
@@ -992,21 +1845,18 @@ def t_trace(host):
 
 @tool("lan", "Network", "every device on my network", alias=("devices", "wifi"))
 def t_lan():
-    route = json.loads(subprocess.run(["ip", "-j", "-4", "route", "show", "default"], capture_output=True, text=True).stdout or "[]")
-    if not route:
+    me = home_network()
+    if not me:
         raise Fail("You're not connected to a network.")
-    dev, gw = route[0]["dev"], route[0].get("gateway")
-    info = json.loads(subprocess.run(["ip", "-j", "-4", "addr", "show", "dev", dev], capture_output=True, text=True).stdout)
-    a = info[0]["addr_info"][0]
-    net = ipaddress.ip_network(f"{a['local']}/{max(23, a['prefixlen'])}", strict=False)
+    dev, mine, bits, gw = me
+    net = ipaddress.ip_network(f"{mine}/{max(23, bits)}", strict=False)
     if not net.is_private:
         raise Fail("This connection isn't a private home network, so I won't scan it.")
     head(f"Devices on {net} ({dev})")
     with cf.ThreadPoolExecutor(64) as ex:
-        up = set(ip for ip, ok in ex.map(lambda ip: (str(ip), subprocess.run(
-            ["ping", "-n", "-c", "1", "-W", "1", str(ip)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0), net.hosts()) if ok)
-    near = json.loads(subprocess.run(["ip", "-j", "-4", "neigh", "show", "dev", dev], capture_output=True, text=True).stdout or "[]")
-    mac = {n["dst"]: n["lladdr"] for n in near if n.get("lladdr") and "FAILED" not in n.get("state", [])}
+        hosts = list(map(str, net.hosts()))
+        up = {ip for ip, r in zip(hosts, ex.map(ping_once, hosts)) if r[2]} | {mine}
+    mac = neighbours()
     ips = sorted(up | {i for i in mac if ipaddress.ip_address(i) in net}, key=ipaddress.ip_address)
 
     def rname(ip):
@@ -1016,35 +1866,56 @@ def t_lan():
             return ""
     with cf.ThreadPoolExecutor(32) as ex:
         for ip, name in zip(ips, ex.map(rname, ips)):
-            tag = "this PC" if ip == a["local"] else "router" if ip == gw else ""
+            tag = "this PC" if ip == mine else "router" if ip == gw else ""
             say(f"  {fg(GREEN, '●')} {fg(CREAM, ip.ljust(16), True)}{fg(DIM, mac.get(ip, '').ljust(19))}{fg(CYAN, clean(name) or '-')}  {fg(YELLOW, tag)}")
     say(fg(DIM, f"  {len(ips)} devices"))
 
 
-@tool("scan", "Network", "deep port scan with versions (nmap)", ("host", None), ("ports, like 1-65535", "top 1000"), alias=("nmap",))
+@tool("scan", "Network", "deep port scan with versions", ("host", None), ("ports, like 1-65535", "top 1000"), alias=("nmap",))
 def t_scan(host, ports):
     import xml.etree.ElementTree as ET
     host, ports = host_of(host), ports.strip()
-    if not shutil.which("nmap"):
-        raise Fail("This one needs nmap installed.")
-    if ports == "top 1000":
-        pick = ["--top-ports", "1000"]
-    elif re.fullmatch(r"\d+(-\d+)?(,\d+(-\d+)?)*", ports):
-        pick = ["-p", ports]
-    else:
+    if ports != "top 1000" and not re.fullmatch(r"\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*", ports):
         raise Fail("Ports look like 80, 1-1000, or 22,80,443")
     head(f"Scanning {host} ({ports})")
     say(fg(DIM, "  Can take a minute or two. Only scan things you own or may test."))
-    r = subprocess.run(["nmap", "-Pn", "-sV", "-T4", "--open", *pick, *(["-6"] if ":" in host else []), "-oX", "-", host],
-                       capture_output=True, text=True)
-    if r.returncode:
-        raise Fail(clean(r.stderr.strip() or "nmap failed"))
+    nmap = shutil.which("nmap") or shutil.which("nmap", path=os.path.expandvars(r"%ProgramFiles(x86)%\Nmap;%ProgramFiles%\Nmap") if WIN else "")
     n = 0
-    for p in ET.fromstring(r.stdout).iter("port"):
-        s, n = p.find("service"), n + 1
-        g = (lambda k: s.get(k, "") if s is not None else "")
-        say(f"  {fg(GREEN, '●')} {fg(CREAM, p.get('portid').ljust(7), True)}{fg(CYAN, clean(g('name')).ljust(16))}"
-            + fg(DIM, clean(" ".join(filter(None, (g("product"), g("version"), g("extrainfo")))))))
+    if nmap:
+        pick = ["--top-ports", "1000"] if ports == "top 1000" else ["-p", ports]
+        r = run([nmap, "-Pn", "-sV", "--version-light", "-T4", "--open", *pick, *(["-6"] if ":" in host else []), "-oX", "-", host])
+        if r.returncode:
+            raise Fail(clean(r.stderr.strip() or "nmap failed"))
+        for p in ET.fromstring(r.stdout).iter("port"):
+            s, n = p.find("service"), n + 1
+            g = (lambda k: s.get(k, "") if s is not None else "")
+            say(f"  {fg(GREEN, '●')} {fg(CREAM, p.get('portid').ljust(7), True)}{fg(CYAN, clean(g('name')).ljust(16))}"
+                + fg(DIM, clean(" ".join(filter(None, (g("product"), g("version"), g("extrainfo")))))))
+    else:
+        say(fg(DIM, "  nmap isn't installed, so this is kit's own simpler scan."))
+        ip, want = resolve(host), set(PORTS) | set(range(1, 1025))
+        if ports != "top 1000":
+            want = set()
+            for part in ports.split(","):
+                a, _, b = part.partition("-")
+                want.update(range(max(1, int(a)), min(65535, int(b or a)) + 1))
+
+        def probe(p):
+            try:
+                with socket.create_connection((ip, p), 1.5) as s:
+                    s.settimeout(1)
+                    try:
+                        return s.recv(120).decode("utf-8", "replace").strip().split("\n")[0]
+                    except OSError:
+                        return ""
+            except OSError:
+                return None
+        want = sorted(want)
+        with cf.ThreadPoolExecutor(200) as ex:
+            for p, hello in zip(want, ex.map(probe, want)):
+                if hello is not None:
+                    n += 1
+                    say(f"  {fg(GREEN, '●')} {fg(CREAM, str(p).ljust(7), True)}{fg(CYAN, PORTS.get(p, '?').ljust(16))}{fg(DIM, clean(hello))}")
     say(fg(DIM, f"  {n} open"))
 
 
@@ -1196,27 +2067,41 @@ def t_find(text, folder):
     folder = os.path.realpath(os.path.expanduser(folder))
     if not os.path.isdir(folder):
         raise Fail("That folder doesn't exist.")
-    skip = ["--exclude-dir=" + x for x in (".git", "node_modules", "target", "dist", "build", ".cache", "__pycache__")]
-    p = subprocess.Popen(["grep", "-rnIiFZ", *skip, "-e", text, "--", folder], stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, text=True, errors="replace")
-    n, last, pat = 0, None, re.compile("(" + re.escape(text) + ")", re.I)
-    for line in p.stdout:
-        path, _, rest = line.rstrip("\n").partition("\0")
-        num, _, code = rest.partition(":")
-        if path != last:
-            last = path
-            say(fg(BLUE, clean(os.path.relpath(path, folder)), True))
-        m = pat.search(code)
-        code = code[max(0, m.start() - 60):m.start() + 160] if m else code[:200]
-        say(fg(DIM, num.rjust(6)) + "  " + "".join(fg(ORANGE, clean(x), True) if i % 2 else clean(x) for i, x in enumerate(pat.split(code.strip()))))
-        n += 1
-        if n >= 500:
-            p.kill()
-            break
-    p.wait()
+    skip = {".git", "node_modules", "target", "dist", "build", ".cache", "__pycache__"}
+    n, pat, raw = 0, re.compile("(" + re.escape(text) + ")", re.I), re.compile(re.escape(text.encode()), re.I)
+    for d, subs, files in os.walk(folder):
+        subs[:] = sorted(s for s in subs if s not in skip)
+        for name in sorted(files):
+            path = os.path.join(d, name)
+            try:
+                if not os.path.isfile(path) or os.path.getsize(path) > 50_000_000:
+                    continue
+                with open(path, "rb") as f:
+                    data = f.read(4096)
+                    if b"\0" in data:           # not a text file
+                        continue
+                    data += f.read()
+            except OSError:
+                continue
+            if text.isascii() and not raw.search(data):
+                continue
+            shown = False
+            for num, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+                m = pat.search(line)
+                if not m:
+                    continue
+                if not shown:
+                    shown = True
+                    say(fg(BLUE, clean(os.path.relpath(path, folder)), True))
+                line = line[max(0, m.start() - 60):m.start() + 160].strip()
+                say(fg(DIM, str(num).rjust(6)) + "  " + "".join(fg(ORANGE, clean(x), True) if i % 2 else clean(x) for i, x in enumerate(pat.split(line))))
+                n += 1
+                if n >= 500:
+                    say(fg(DIM, "  500 matches, stopping there"))
+                    return
     if not n:
         raise Fail("No matches.")
-    say(fg(DIM, f"  {n} matches" + (" (stopped at 500)" if n >= 500 else "")))
+    say(fg(DIM, f"  {n} matches"))
 
 
 @tool("serve", "Dev", "share a folder over Wi-Fi, secret link", ("folder", None), ("port", "8099"), alias=("share",))
@@ -1234,7 +2119,11 @@ def t_serve(folder, port):
                 return self.send_error(404)
             self.path = "/" + rest
             real = os.path.realpath(self.translate_path(self.path))
-            if os.path.commonpath([real, folder]) != folder:        # no symlinks out of the folder
+            try:
+                inside = os.path.commonpath([real, folder]) == folder
+            except ValueError:                  # another drive
+                inside = False
+            if not inside:                      # no links out of the folder
                 return self.send_error(404)
             if os.path.isdir(real) and not self.path.split("?")[0].endswith("/"):
                 self.send_response(301)
@@ -1244,7 +2133,7 @@ def t_serve(folder, port):
             return super().send_head()
 
         def log_message(self, f, *a):
-            say(f"  {fg(DIM, dt.datetime.now().strftime('%-I:%M:%S %p'))}  {fg(CYAN, self.client_address[0])}  {clean((f % a).replace(key, '***'))}")
+            say(f"  {fg(DIM, clock())}  {fg(CYAN, self.client_address[0])}  {clean((f % a).replace(key, '***'))}")
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), functools.partial(H, directory=folder))
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         try:
@@ -1260,61 +2149,30 @@ def t_serve(folder, port):
 
 @tool("dash", "Your PC", "live system dashboard", alias=("top", "live", "monitor"))
 def t_dash():
-    def net():
-        with open("/proc/net/dev") as f:
-            rows = [x.split(":") for x in f if ":" in x]
-        v = [r[1].split() for r in rows if os.path.exists(f"/sys/class/net/{r[0].strip()}/device")]
-        return sum(int(x[0]) for x in v), sum(int(x[8]) for x in v)
-
-    def procs():
-        out = {}
-        for pid in filter(str.isdigit, os.listdir("/proc")):
-            try:
-                with open(f"/proc/{pid}/stat") as f:
-                    s = f.read()
-            except OSError:
-                continue
-            f = s[s.rindex(")") + 2:].split()
-            out[pid] = (s[s.index("(") + 1:s.rindex(")")], int(f[11]) + int(f[12]), int(f[21]) * 4096)
-        return out
-
-    def temp():
-        best = 0
-        for d in os.listdir("/sys/class/hwmon") if os.path.isdir("/sys/class/hwmon") else []:
-            try:
-                with open(f"/sys/class/hwmon/{d}/name") as f:
-                    if f.read().strip() not in ("coretemp", "k10temp", "zenpower"):
-                        continue
-                with open(f"/sys/class/hwmon/{d}/temp1_input") as f:
-                    best = max(best, int(f.read()) / 1000)
-            except (OSError, ValueError):
-                pass
-        return best
     spark = lambda xs, top, c: fg(c, "".join("▁▂▃▄▅▆▇█"[min(7, int(x / max(top, 1e-9) * 7.99))] for x in xs))
     hot = lambda x: GREEN if x < .6 else YELLOW if x < .85 else RED
-    room, hist, tick = max(12, min(60, columns() - 34)), [[], [], [], []], os.sysconf("SC_CLK_TCK")
-    a, na, pa, ta = cpu_times(), net(), procs(), time.time()
+    room, hist = max(12, min(60, columns() - 34)), [[], [], [], []]
+    a, na, pa, ta = cpu_times(), net_bytes(), processes(), time.time()
     while True:
         time.sleep(1)
-        b, nb, pb, tb = cpu_times(), net(), procs(), time.time()
+        b, nb, pb, tb = cpu_times(), net_bytes(), processes(), time.time()
         use = [1 - (i2 - i1) / max(1, t2 - t1) for (t1, i1), (t2, i2) in zip(a, b)]
-        with open("/proc/meminfo") as f:
-            mem = {k: int(v.split()[0]) * 1024 for k, v in (x.split(":") for x in f)}
-        ram = 1 - mem["MemAvailable"] / mem["MemTotal"]
+        total, avail, _, _ = memory()
+        ram = 1 - avail / total
         for h, v in zip(hist, (use[0], ram, (nb[0] - na[0]) / (tb - ta), (nb[1] - na[1]) / (tb - ta))):
             h.append(v)
             del h[:-room]
-        tc, down, up = temp(), max(0, hist[2][-1]), max(0, hist[3][-1])
-        L = [fg(ORANGE, "▌ ", True) + fg(CREAM, f"Live  {dt.datetime.now():%-I:%M:%S %p}", True) + (fg(hot(tc / 100), f"   CPU {tc:.0f}°C") if tc else ""), ""]
+        tc, down, up = cpu_temp(), max(0, hist[2][-1]), max(0, hist[3][-1])
+        L = [fg(ORANGE, "▌ ", True) + fg(CREAM, f"Live  {clock()}", True) + (fg(hot(tc / 100), f"   CPU {tc:.0f}°C") if tc else ""), ""]
         L.append(f"  {fg(DIM, 'CPU ')} {fg(hot(use[0]), f'{use[0] * 100:9.0f}%  ')} {spark(hist[0], 1, hot(use[0]))}")
         L.append(f"  {fg(DIM, 'RAM ')} {fg(hot(ram), f'{ram * 100:9.0f}%  ')} {spark(hist[1], 1, hot(ram))}")
         L.append(f"  {fg(DIM, 'down')} {fg(CYAN, (size(down) + '/s').rjust(12))} {spark([max(0, x) for x in hist[2]], max(hist[2] + [1e5]), CYAN)}")
         L.append(f"  {fg(DIM, 'up  ')} {fg(PURPLE, (size(up) + '/s').rjust(12))} {spark([max(0, x) for x in hist[3]], max(hist[3] + [1e5]), PURPLE)}")
-        L += ["  " + fg(DIM, "core") + " " * 14 + "".join(fg(hot(u), "▁▂▃▄▅▆▇█"[min(7, int(u * 8))]) for u in use[1:]), "",
+        L += ["  " + fg(DIM, "core") + " " * 14 + "".join(fg(hot(u), "▁▂▃▄▅▆▇█"[max(0, min(7, int(u * 8)))]) for u in use[1:]), "",
               "  " + fg(DIM, "PID".ljust(9) + "APP".ljust(20) + "CPU".rjust(6) + "RAM".rjust(12))]
-        busy = sorted(((pb[p][1] - pa[p][1]) / tick / (tb - ta), p) for p in pb if p in pa)[::-1][:8]
+        busy = sorted(((pb[p][1] - pa[p][1]) / (tb - ta), p) for p in pb if p in pa)[::-1][:8]
         for u, p in busy:
-            L.append("  " + fg(DIM, p.ljust(9)) + fg(CREAM, clean(pb[p][0])[:18].ljust(20)) + fg(hot(u), f"{u * 100:5.0f}%") + fg(DIM, size(pb[p][2]).rjust(12)))
+            L.append("  " + fg(DIM, str(p).ljust(9)) + fg(CREAM, clean(pb[p][0])[:18].ljust(20)) + fg(hot(u), f"{u * 100:5.0f}%") + fg(DIM, size(pb[p][2]).rjust(12)))
         frame = "\n".join(L) + "\n"
         sys.stdout.write("\f\n" + frame if CHILD else "\x1b[H\x1b[2J" + frame if sys.stdout.isatty() else frame)
         sys.stdout.flush()
@@ -1327,28 +2185,38 @@ def t_dash():
 def t_junk():
     home = os.path.expanduser("~")
     head("Space you could free")
-    spots = [("app caches", f"{home}/.cache", "clear per app; close apps first"),
-             ("trash", f"{home}/.local/share/Trash", "empty the Trash"),
-             ("package downloads", "/var/cache/pacman/pkg", "sudo pacman -Sc"),
-             ("system logs", "/var/log/journal", "sudo journalctl --vacuum-size=200M"),
-             ("cargo downloads", f"{home}/.cargo/registry", "re-downloads when needed"),
-             ("npm cache", f"{home}/.npm", "npm cache clean --force"),
-             ("gradle cache", f"{home}/.gradle/caches", "re-downloads when needed")]
+    if WIN:
+        local, root = os.environ.get("LOCALAPPDATA", home), os.environ.get("SystemRoot", r"C:\Windows")
+        drive = os.path.splitdrive(root)[0] + "\\"
+        spots = [("temp files", tempfile.gettempdir(), "Settings > System > Storage"),
+                 ("Windows temp files", root + r"\Temp", "Settings > System > Storage"),
+                 ("update downloads", root + r"\SoftwareDistribution\Download", "Settings > System > Storage"),
+                 ("old Windows version", drive + "Windows.old", "Settings > System > Storage"),
+                 ("recycle bin", drive + "$Recycle.Bin", "empty the Recycle Bin"),
+                 ("npm cache", local + r"\npm-cache", "npm cache clean --force"),
+                 ("pip cache", local + r"\pip\Cache", "pip cache purge")]
+    else:
+        spots = [("app caches", f"{home}/.cache", "clear per app; close apps first"),
+                 ("trash", f"{home}/.local/share/Trash", "empty the Trash"),
+                 ("system logs", "/var/log/journal", "sudo journalctl --vacuum-size=200M"),
+                 ("npm cache", f"{home}/.npm", "npm cache clean --force"),
+                 *(("package downloads", p, how) for p, how in (
+                     ("/var/cache/pacman/pkg", "sudo pacman -Sc"), ("/var/cache/apt/archives", "sudo apt clean"),
+                     ("/var/cache/dnf", "sudo dnf clean all"), ("/var/cache/libdnf5", "sudo dnf clean all"),
+                     ("/var/cache/zypp", "sudo zypper clean --all"), ("/var/cache/apk", "sudo apk cache clean"),
+                     ("/var/cache/xbps", "sudo xbps-remove -O"), ("/var/cache/distfiles", "sudo eclean distfiles")))]
+    spots += [("cargo downloads", os.path.join(home, ".cargo", "registry"), "re-downloads when needed"),
+              ("gradle cache", os.path.join(home, ".gradle", "caches"), "re-downloads when needed")]
     for d, subs, files in os.walk(home):
         rel = os.path.relpath(d, home)
         if "node_modules" in subs:
-            spots.append((rel + "/node_modules", d + "/node_modules", "npm install brings it back"))
+            spots.append((os.path.join(rel, "node_modules"), os.path.join(d, "node_modules"), "npm install brings it back"))
         if "target" in subs and "Cargo.toml" in files:
-            spots.append((rel + "/target", d + "/target", "cargo clean"))
-        subs[:] = [] if rel.count("/") >= 4 else [s for s in subs if not s.startswith(".") and s not in ("node_modules", "target")]
-
-    def du(p):
-        if not os.path.isdir(p):
-            return 0
-        out = subprocess.run(["du", "-sx", "-B1", "--", p], capture_output=True, text=True, errors="replace").stdout
-        return int(out.split()[0]) if out else 0
+            spots.append((os.path.join(rel, "target"), os.path.join(d, "target"), "cargo clean"))
+        subs[:] = [] if rel.count(os.sep) >= 4 else [s for s in subs if not s.startswith(".") and s not in ("node_modules", "target", "AppData")]
+    spots = [s for s in spots if os.path.isdir(s[1])]
     with cf.ThreadPoolExecutor(4) as ex:
-        rows = sorted(((n, s) for s, n in zip(spots, ex.map(lambda s: du(s[1]), spots)) if n > 20e6), key=lambda x: -x[0])
+        rows = sorted(((n, s) for s, n in zip(spots, ex.map(lambda s: disk_use(s[1]), spots)) if n > 20e6), key=lambda x: -x[0])
     for n, (name, _, how) in rows[:25]:
         say(f"  {fg(YELLOW, size(n).rjust(9))}  {fg(CREAM, clean(name)[-40:].ljust(41))}{fg(DIM, how)}")
     kv("total", size(sum(n for n, _ in rows)), GREEN, 8)
@@ -1357,31 +2225,54 @@ def t_junk():
 
 @tool("health", "Your PC", "failed services and system errors", alias=("logs", "errors"))
 def t_health():
+    bad, seen = [], {}
+
+    def note(who, msg):
+        k = str(who), re.sub(r"0x[0-9a-f]+|\d+", "#", (msg.strip().splitlines() or [""])[0])[:160]
+        seen[k] = seen.get(k, 0) + 1
+    if WIN:
+        bad = [(r["Name"], r["DisplayName"]) for r in powershell(
+            "ConvertTo-Json -Compress @(Get-CimInstance Win32_Service | Where-Object {$_.StartMode -eq 'Auto' -and $_.State -eq 'Stopped' "
+            "-and $_.ExitCode -notin 0,1077} | Select-Object Name,DisplayName)")]
+        for r in powershell("ConvertTo-Json -Compress @(Get-WinEvent -MaxEvents 500 -ErrorAction SilentlyContinue -FilterHashtable "
+                            "@{LogName='System','Application'; Level=1,2; StartTime=(Get-Date).AddDays(-2)} | Select-Object ProviderName,Message)"):
+            note(r.get("ProviderName"), r.get("Message") or "")
+        since = "Errors in the last 2 days"
+    else:
+        since = "Errors since boot"
+        for scope in ([], ["--user"]):
+            r = run(["systemctl", *scope, "--failed", "--no-legend", "--plain"])
+            bad += [(x.split()[0], x.split(None, 4)[-1]) for x in r.stdout.splitlines() if x.strip()] if r else []
+        if not shutil.which("systemctl"):
+            r = run(["rc-status", "--crashed"])         # OpenRC: Alpine, Gentoo, Artix
+            bad += [(x.split()[0], "crashed") for x in r.stdout.splitlines() if x.strip()] if r else []
+        r = run(["journalctl", "-b", "-p", "3", "-q", "--no-pager", "-o", "json", "-n", "3000"])
+        for line in r.stdout.splitlines() if r else []:
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(j.get("MESSAGE"), str):
+                note(j.get("SYSLOG_IDENTIFIER", "?"), j["MESSAGE"])
+        if r is None:
+            r = run(["dmesg", "-l", "err,crit,alert,emerg"])
+            if r is None or r.returncode:
+                since = None
+            else:
+                for line in r.stdout.splitlines():
+                    note("kernel", re.sub(r"^\[[^\]]*\]\s*", "", line))
     head("Failed services")
-    bad = 0
-    for scope in ([], ["--user"]):
-        out = subprocess.run(["systemctl", *scope, "--failed", "--no-legend", "--plain"], capture_output=True, text=True).stdout
-        for line in out.splitlines():
-            f, bad = line.split(None, 4), bad + 1
-            say(f"  {fg(RED, '✗')} {fg(CREAM, clean(f[0]))}  {fg(DIM, clean(f[-1]))}")
+    for name, what in bad:
+        say(f"  {fg(RED, '✗')} {fg(CREAM, clean(name))}  {fg(DIM, clean(what))}")
     if not bad:
         say(fg(GREEN, "  ✓ none"))
     say()
-    head("Errors since boot")
-    out = subprocess.run(["journalctl", "-b", "-p", "3", "-q", "--no-pager", "-o", "json", "-n", "3000"], capture_output=True, text=True, errors="replace").stdout
-    seen = {}
-    for line in out.splitlines():
-        try:
-            j = json.loads(line)
-        except ValueError:
-            continue
-        msg = j.get("MESSAGE")
-        if isinstance(msg, str):
-            k = (str(j.get("SYSLOG_IDENTIFIER", "?")), re.sub(r"0x[0-9a-f]+|\d+", "#", msg.splitlines()[0] if msg else "")[:160])
-            seen[k] = seen.get(k, 0) + 1
+    head(since or "Errors")
     for (who, msg), n in sorted(seen.items(), key=lambda x: -x[1])[:15]:
         say(f"  {fg(YELLOW, f'{n}x'.rjust(6))}  {fg(CYAN, clean(who))}  {fg(DIM, clean(msg))}")
-    if not seen:
+    if not since:
+        say(fg(YELLOW, "  This system won't show its log without admin rights."))
+    elif not seen:
         say(fg(GREEN, "  ✓ none"))
 
 
@@ -1451,7 +2342,7 @@ QUIPS = {
     "run": ["cardio day"], "sleep": ["zzz..."], "party": ["WOOO"], "ghost": ["boo"], "wake": ["I'm up! I'm up!"],
     "Network": ["sending packets...", "come back, packet!"], "Websites": ["inspecting...", "hmm, interesting"],
     "Dev": ["compiling thoughts...", "typing very fast"], "Your PC": ["checking the machine", "hard hat on"],
-    "Minecraft": ["mining for answers", "never dig straight down"], "Fun": ["yay"],
+    "Minecraft": ["mining for answers", "never dig straight down"], "Fun": ["yay"], "GitHub": ["watering the graph", "green squares!", "git blame says you"],
     "happy": ["done!", "easy", "got it"], "sad": ["that didn't work", "oof. try again?"],
     "levelup": ["LEVEL UP!"], "coffee": ["ahh, fuel", "cup number six"], "skate": ["do a kickflip!"],
     "guitar": ["this next one's new"], "magic": ["is this your card?", "abracadabra"], "hoops": ["nothing but net"],
@@ -1463,8 +2354,7 @@ QUIPS = {
 
 class Mascot:
     def __init__(self):
-        self.path = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
-                                 "kit", "state.json")
+        self.path = os.path.join(folder_for("data"), "state.json")
         self.xp, self.hat = 0, 0
         try:
             with open(self.path) as f:
@@ -1835,6 +2725,17 @@ class Mascot:
             if hit:
                 for i in range(4):
                     self.put(23 + random.randrange(6), 13 + random.randrange(5), YELLOW)
+        elif s == "GitHub":
+            self.body(0, y, "open" if beat % 9 else "happy", look=1, arms=(0, 1 + beat % 2))
+            self.rect(17, y + 2, 4, 3, CYAN), self.rect(21, y + 2, 2, 1, CYAN)        # a watering can
+            for i in range(3):
+                self.put(23 + (i * 2 + beat) % 4, y + 3 + int(t * 9 + i * 3) % 5, BLUE)
+            for i in range(12):                     # squares that grow greener as he goes
+                lv = max(0, min(4, int(t * 2 - i * .5)))
+                self.rect(18 + i % 4 * 3, 2 + i // 4 * 3, 2, 2, GREENS[lv])
+            for i in range(5):
+                h = min(3, int(t * 1.5) - i % 3)
+                self.rect(21 + i * 2, PH - 1 - max(0, h), 1, max(0, h), GREENS[3])
         elif s == "Minecraft":
             hit = int(t * 4) % 2
             self.body(0, y, "open", look=1, arms=(0, 0 if hit else 3))
@@ -1970,12 +2871,12 @@ class TUI:
         self.tool, self.vals, self.field, self.cur = None, [], 0, 0
         self.lines, self.scroll, self.follow, self.note = [], 0, True, ""
         self.proc, self.buf, self.rc = None, b"", None
-        self.last, self.saved, self.active = {}, None, False
+        self.last, self.term, self.active = {}, None, False
         self.rev, self.cache = 0, (None, [])
         self.code, self.cy, self.cx, self.demo = [""], 0, 0, None
         self.scratch = os.path.join(os.path.dirname(self.m.path), "scratch.py")
         try:
-            with open(self.scratch) as f:
+            with open(self.scratch, encoding="utf-8") as f:
                 self.code = f.read().split("\n")
         except (OSError, ValueError):
             pass
@@ -1983,31 +2884,24 @@ class TUI:
 
     # terminal
     def enter(self):
-        import termios, tty
-        fd = sys.stdin.fileno()
-        self.saved = termios.tcgetattr(fd)
-        tty.setraw(fd)
+        self.term = WinTerm() if WIN else UnixTerm()
         self.active, self.last = True, {}
         self.write("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?7l\x1b[2J")
 
     def leave(self):
         if self.active:
-            import termios
             self.active = False
             self.write("\x1b[?7h\x1b[?2004l\x1b[?25h\x1b[?1049l")
-            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.saved)
+            self.term.close()
 
-    @staticmethod
-    def write(s):
-        b = s.encode("utf-8", "replace")
-        while b:
-            b = b[os.write(1, b):]
+    def write(self, s):
+        self.term.write(s)
 
     def run(self):
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise Fail("This needs a real terminal.")
         atexit.register(self.leave)
-        for sg in (signal.SIGTERM, signal.SIGHUP):
+        for sg in filter(None, (signal.SIGTERM, getattr(signal, "SIGHUP", None))):
             signal.signal(sg, lambda *_: sys.exit(0))
         self.enter()
         try:
@@ -2019,26 +2913,15 @@ class TUI:
 
     def step(self):
         fps = 30 if time.time() - self.start < 1.3 else 5 if self.m.state == "sleep" else 14
-        fds = [0] + ([self.proc.stdout.fileno()] if self.proc else [])
-        end = time.time() + 1 / fps
-        while (left := end - time.time()) > 0:
-            ready = select.select(fds, [], [], left)[0]
-            if 0 in ready:
-                data = os.read(0, 65536)
-                if not data:
-                    return False
-                while data.count(b"\x1b[200~") > data.count(b"\x1b[201~") or self.partial(data):
-                    if not select.select([0], [], [], .5)[0]:
-                        break
-                    data += os.read(0, 65536)
-                for m in KEYRE.finditer(data.decode("utf-8", "replace")):
-                    if self.key(m) is False:
-                        return False
-                break
-            if self.proc and ready:
-                self.pump()
-                break
-        self.pump(poll=True)
+        keys = self.term.read(1 / fps)
+        if keys is None:
+            return False
+        for m in KEYRE.finditer(keys):
+            if self.key(m) is False:
+                return False
+        if keys:                                # keep animation speed steady while typing
+            time.sleep(.005)
+        self.pump()
         quiet = time.time() - self.touched
         self.run_demo()
         self.m.settle("code" if self.mode == "code" else self.anim() if self.proc else "typing" if self.mode == "form" or self.mode == "menu" and self.query and quiet < 4
@@ -2046,14 +2929,6 @@ class TUI:
         self.m.tick()
         self.draw()
         return True
-
-    @staticmethod
-    def partial(b):
-        try:
-            b.decode()
-            return False
-        except UnicodeDecodeError as e:
-            return e.end == len(b) and "unexpected end" in e.reason
 
     # running tools
     def launch(self):
@@ -2075,31 +2950,23 @@ class TUI:
         self.rev += 1
         self.mode, self.lines, self.scroll, self.follow, self.note = "result", [], 0, True, ""
         self.buf, self.rc, self.began = b"", None, time.time()
-        self.proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, start_new_session=True)
-        os.set_blocking(self.proc.stdout.fileno(), False)
+        self.proc = Runner(cmd, env=env, stdin=subprocess.DEVNULL)
         self.m.play(self.anim())
 
     def anim(self):
         return self.tool.cat if self.tool.cat in QUIPS else "Dev"
 
-    def pump(self, poll=False):
+    def pump(self):
         if not self.proc:
             return
-        done = self.proc.poll() is not None
-        for _ in range(10**9 if done else 32):      # a flood of output mustn't freeze the screen
-            try:
-                b = os.read(self.proc.stdout.fileno(), 65536)
-            except BlockingIOError:
-                break
-            if not b:
-                break
-            self.buf += b
+        done = self.proc.finished()
+        self.buf += self.proc.read(10**9 if done else 32)       # a flood of output mustn't freeze the screen
         *full, self.buf = self.buf.split(b"\n")
         if (done or len(self.buf) > 1_000_000) and self.buf:
             full, self.buf = full + [self.buf], b""
         self.rev += bool(full)
         for x in full:
+            x = x[:-1] if x.endswith(b"\r") else x        # Windows line endings
             if self.mode == "code":         # your code may print anything; keep only colours
                 x = b"".join(p if i % 2 else clean(p.decode("utf-8", "replace")).encode()
                              for i, p in enumerate(re.split(rb"(\x1b\[[0-9;]*m)", x)))
@@ -2109,8 +2976,7 @@ class TUI:
                 self.lines.append(x.decode("utf-8", "replace"))
         del self.lines[:-5000]
         if done:
-            self.rc, self.took = self.proc.returncode, time.time() - self.began
-            self.proc.stdout.close()
+            self.rc, self.took = self.proc.p.returncode, time.time() - self.began
             self.proc = None
             if self.rc:
                 self.m.play("sad", 4)
@@ -2122,21 +2988,16 @@ class TUI:
 
     def stop(self):
         if self.proc:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            self.proc.wait()
-            self.proc.stdout.close()
+            self.proc.stop()
             self.proc, self.rc, self.took = None, "stopped", time.time() - self.began
             self.m.play("wave", 1.5)
             self.m.quip = "stopped it"
 
     def copy(self):
         text = SGR.sub("", "\n".join(self.lines))
-        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        for cmd in (["clip"],) if WIN else (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]):
             if shutil.which(cmd[0]):
-                subprocess.run(cmd, input=text.encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(cmd, input=text.encode("utf-16" if WIN else "utf-8"), creationflags=NO_WINDOW, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.note = "copied"
                 return
         self.write("\x1b]52;c;" + base64.b64encode(text.encode()).decode() + "\x07")
@@ -2229,7 +3090,7 @@ class TUI:
             self.vals[self.field], self.cur = "", 0
         elif text and not k:
             text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
-            if len(v) + len(text) > 100_000:      # one env variable tops out near 128 KB
+            if len(json.dumps(self.vals)) + len(json.dumps(text)) > (30_000 if WIN else 120_000):      # the most one env variable holds
                 self.note = "too long to paste; save it and use @file"
                 return
             self.vals[self.field], self.cur = v[:self.cur] + text + v[self.cur:], self.cur + len(text)
@@ -2264,7 +3125,7 @@ class TUI:
             path = os.path.join(d, f"{self.tool.name}-{dt.datetime.now():%Y-%m-%d-%I%M%S%p}.txt")
             try:
                 os.makedirs(d, exist_ok=True)
-                with open(path, "x") as f:
+                with open(path, "x", encoding="utf-8") as f:
                     f.write(SGR.sub("", "\n".join(self.lines)) + "\n")
                 self.note = "saved to ~/Documents/kit"
             except OSError as e:
@@ -2287,7 +3148,7 @@ class TUI:
     def save_code(self):
         try:
             os.makedirs(os.path.dirname(self.scratch), exist_ok=True)
-            with open(self.scratch, "w") as f:
+            with open(self.scratch, "w", encoding="utf-8") as f:
                 f.write("\n".join(self.code))
         except OSError as e:
             self.note = f"couldn't save: {e.strerror}"
@@ -2299,10 +3160,9 @@ class TUI:
             f.write(src.encode())
             f.seek(0)
             # -P keeps files in your home folder from shadowing Python's own modules.
-            self.proc = subprocess.Popen([sys.executable, "-u", "-P", "-"], stdin=f, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         cwd=os.path.expanduser("~"), start_new_session=True,
-                                         env={**env, "PYTHONIOENCODING": "utf-8", "COLUMNS": str(self.pane())})
-        os.set_blocking(self.proc.stdout.fileno(), False)
+            self.proc = Runner([sys.executable, "-u", *(["-P"] if sys.version_info >= (3, 11) else []), "-"], stdin=f,
+                               cwd=os.path.expanduser("~"),
+                               env={**env, "PYTHONIOENCODING": "utf-8", "COLUMNS": str(self.pane())})
 
     def run_demo(self):
         """He writes a program himself, runs it for real, then starts another."""
@@ -2416,7 +3276,11 @@ class TUI:
 
     # drawing
     def layout(self):
-        c, r = shutil.get_terminal_size()
+        try:
+            c, r = os.get_terminal_size(1)
+        except OSError:
+            c, r = 80, 24
+        c, r = max(c, 20), max(r, 6)
         return c, r, r >= 27 and c >= 50, c >= 78 and r >= 17
 
     def pane(self):
@@ -2430,7 +3294,7 @@ class TUI:
         if big:
             pad = " " * ((cols - 44) // 2)
             out += [""] + [pad + r for r in banner(time.time() - 1.7e9, min(1, now / 1.1))]
-            tag = f"{len(TOOLS)} tools  ·  Lv {self.m.level}  ·  {dt.datetime.now():%-I:%M %p}"
+            tag = f"{len(TOOLS)} tools  ·  Lv {self.m.level}  ·  {stamp(dt.datetime.now(), '%-I:%M %p')}"
             out.append(" " * max(0, (cols - len(tag)) // 2) + fg(DIM, tag))
         h = rows - len(out) - 3
         self.room = h
@@ -2568,12 +3432,12 @@ def usage():
 
 
 def load_plugins():
-    """Every .py in ~/.config/kit can use @tool, say, head, kv, Fail and the rest of this file."""
-    d = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "kit")
+    """Every .py in ~/.config/kit (%APPDATA%\\kit on Windows) can use @tool, say, head, kv, Fail and the rest of this file."""
+    d = folder_for("config")
     for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
         if f.endswith(".py"):
             try:
-                with open(os.path.join(d, f)) as fh:
+                with open(os.path.join(d, f), encoding="utf-8") as fh:
                     exec(compile(fh.read(), os.path.join(d, f), "exec"), {**globals(), "__name__": "kit_plugin"})
             except Exception as e:
                 print(f"kit: skipped plugin {f}: {e}", file=sys.stderr)
@@ -2585,6 +3449,12 @@ def load_plugins():
 
 
 def main():
+    global COLOR
+    for f in (sys.stdin, sys.stdout, sys.stderr):
+        if f is not None and hasattr(f, "reconfigure"):
+            f.reconfigure(encoding="utf-8", errors="replace")
+    if WIN and COLOR and not CHILD and not console_mode(-11, on=0x5):
+        COLOR = False                           # a console from before Windows 10 colours
     argv = sys.argv[1:]
     load_plugins()
     try:
@@ -2627,7 +3497,7 @@ def main():
         msg = str(e)
     except EOFError:
         msg = "No input given."
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
         msg = "Timed out. It may be offline or blocking us."
     except socket.gaierror:
         msg = "Couldn't find that address. Check the spelling and your connection."

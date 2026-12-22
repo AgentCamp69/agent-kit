@@ -1,5 +1,6 @@
-"""Run: python3 test_kit.py"""
-import io, unittest
+"""Run: python3 -m unittest discover tests"""
+import io, os, sys, unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit
 
 
@@ -38,6 +39,16 @@ class Tests(unittest.TestCase):
         self.assertEqual([t.name for t in kit.search("ping github.com")], ["ping"])
         t = kit.TOOLS["regex"]
         self.assertEqual(kit.join_args(t, ["a", "b", "c"]), ["a", "b c"])
+
+    def test_dns_reply(self):
+        q = b"\x01a\x02bc\0"
+        head = b"\0\0\x81\x80\0\x01\0\x03\0\0\0\0" + q + b"\0\x01\0\x01"
+        rr = lambda kind, d: b"\xc0\x0c" + kit.struct.pack(">HHIH", kind, 1, 60, len(d)) + d
+        reply = head + rr(1, bytes([1, 2, 3, 4])) + rr(15, b"\0\x05\xc0\x0c") + rr(16, b"\x02hi\x01!")
+        self.assertEqual(kit.dns_parse(reply), ["1.2.3.4", "5 a.bc.", '"hi" "!"'])
+        loop = b"\0" * 12 + b"\xc0\x0c"
+        with self.assertRaises(ValueError):
+            kit.dns_name(loop, 12)
 
     def test_every_animation_draws(self):
         m = kit.Mascot()
