@@ -89,6 +89,7 @@ class Screen(unittest.TestCase):
             t.see('{"abcd":1}')
             t.press("\r")
             t.see('"abcd": 1')
+            t.see("done in")                                # until then, esc means stop
             t.press("\x1b")
             t.press("\x15pet\r")
             t.see("PLAYGROUND")

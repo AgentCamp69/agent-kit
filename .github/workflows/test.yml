@@ -34,10 +34,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {image: "ubuntu:22.04", get: "apt-get update -qq && apt-get install -qqy python3 iputils-ping"}
-          - {image: "ubuntu:latest", get: "apt-get update -qq && apt-get install -qqy python3"}
-          - {image: "debian:11", get: "apt-get update -qq && apt-get install -qqy python3"}
-          - {image: "debian:stable", get: "apt-get update -qq && apt-get install -qqy python3 iputils-ping"}
+          - {image: "ubuntu:22.04", get: "apt-get update -qq && apt-get install -qqy python3 iputils-ping ca-certificates"}
+          - {image: "ubuntu:latest", get: "apt-get update -qq && apt-get install -qqy python3 ca-certificates"}
+          - {image: "debian:12", get: "apt-get update -qq && apt-get install -qqy python3 ca-certificates"}
+          - {image: "debian:stable", get: "apt-get update -qq && apt-get install -qqy python3 iputils-ping ca-certificates"}
           - {image: "fedora:latest", get: "dnf -qy install python3"}
           - {image: "rockylinux/rockylinux:9", get: "dnf -qy install python3 iputils"}
           - {image: "archlinux:latest", get: "pacman -Syu --noconfirm --quiet python >/dev/null"}

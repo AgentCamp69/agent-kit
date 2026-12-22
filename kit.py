@@ -1537,6 +1537,8 @@ def gh_api(path, body=None, missing="GitHub doesn't have that."):
         raise Fail(missing)
     if r.status == 401:
         raise Fail("GitHub didn't accept your login. Try: gh auth login")
+    if r.status == 403 and r.headers.get("X-RateLimit-Remaining") != "0" and not r.headers.get("Retry-After"):
+        raise Fail("GitHub says your login isn't allowed to see that.")
     if r.status in (403, 429):
         raise Fail("GitHub's hourly limit is used up." + ("" if gh_token() else " Signing in with  gh auth login  raises it a lot."))
     if r.status >= 400:
@@ -1550,7 +1552,10 @@ def gh_who(name):
     if name:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", name):
             raise Fail("That isn't a valid GitHub username.")
-        mine = gh_api("user")["login"] if gh_token() else ""
+        try:
+            mine = gh_api("user")["login"] if gh_token() else ""
+        except Fail:                            # a limited login can still look other people up
+            mine = ""
         return name, name.lower() == mine.lower()
     if not gh_token():
         raise Fail("I don't know who you are yet. Sign in with  gh auth login  or type a username.")

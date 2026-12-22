@@ -1,25 +1,33 @@
 # agent-kit
 
-40 developer tools in one terminal menu, with a mascot who reacts to everything you do.
-One Python file. Nothing else to install.
+44 developer tools in one terminal menu, with a mascot who reacts to everything you do.
+Works on Windows 10, Windows 11, and any Linux distro.
 
 ![demo](docs/demo.gif)
 
 ## Install
 
-You need Linux and Python 3.12 or newer.
+**Windows 10 and 11** (in PowerShell or Windows Terminal, no admin needed):
 
-```sh
-mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/AgentCamp69/agent-kit/main/kit.py -o ~/.local/bin/kit
-chmod +x ~/.local/bin/kit
-kit
+```powershell
+irm https://raw.githubusercontent.com/AgentCamp69/agent-kit/main/install.ps1 | iex
 ```
 
-If your shell says `kit` isn't found, add `~/.local/bin` to your PATH.
-To update, run the `curl` line again. To uninstall, delete `~/.local/bin/kit`.
+It installs Python for you if you don't have it. [Windows Terminal](https://aka.ms/terminal) looks best; the old console window works but may miss some symbols.
 
-Some tools use common system programs: `ping`, `dig`, `curl`, `ip`, `ss`, `git`, `journalctl`. `scan` needs `nmap`.
+**Linux, any distro:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AgentCamp69/agent-kit/main/install.sh | sh
+```
+
+Needs Python 3.9 or newer, which nearly every distro already has. If yours doesn't, the installer tells you the command.
+
+Then run `kit`. To update, run the same line again.
+
+To uninstall, delete `%LOCALAPPDATA%\Programs\kit` on Windows, or `~/.local/bin/kit` and `~/.local/share/agent-kit` on Linux.
+
+Nothing else is required. A few tools do more if you have `ping` (Linux), `git`, `nmap`, or the GitHub program `gh`.
 
 ## Use it
 
@@ -48,11 +56,24 @@ kit help                      # list everything
 | **Websites** | `domain` `ssl` `headers` `redirects` `timing` `watch` `email` `subs` `audit` |
 | **Dev** | `json` `jwt` `b64` `url` `hash` `uuid` `password` `time` `regex` `color` `http` `find` `serve` |
 | **Your PC** | `port` `killport` `sys` `big` `repos` `dash` `junk` `health` |
+| **GitHub** | `github` `ghrepos` `repo` `ghfind` |
 | **Minecraft** | `mc` (Java server status) |
 | **Fun** | `pet` |
 
 Only use `scan` and `ports` on machines you own or have permission to test.
 `serve` lets anyone on your network with the secret link read the folder you pick, until you stop it.
+
+## GitHub
+
+```sh
+kit github                    # your profile, contribution graph, and streak
+kit github torvalds           # anyone else's
+kit myrepos                   # all your repos, private ones included
+kit repo astral-sh/uv         # stars, languages, contributors, latest commits
+kit ghfind terminal toolbox   # search GitHub
+```
+
+For your own account, sign in once with `gh auth login`. Looking up other people works without it.
 
 ## The mascot
 
@@ -66,7 +87,7 @@ Press `x` for **coding mode**, a small Python scratchpad:
 
 ## Add your own tools
 
-Put a `.py` file in `~/.config/kit/`. It shows up in the menu next time you open it.
+Put a `.py` file in `~/.config/kit/` (`%APPDATA%\kit` on Windows). It shows up in the menu next time you open it.
 
 ```python
 @tool("hello", "Mine", "say hi", ("name", "world"))
@@ -81,13 +102,13 @@ Plugins run with your permissions, so only add ones you trust.
 ## Privacy
 
 There's no tracking. Lookups go to the site you name, and some use public services:
-rdap.org (`domain`), crt.sh and certspotter.com (`subs`), and Cloudflare (`ip`, `speed`).
-XP, your hat, and the scratchpad are kept in `~/.local/share/kit/`. Other input isn't saved unless you press `s`.
+rdap.org (`domain`), crt.sh and certspotter.com (`subs`), Cloudflare (`ip`, `speed`), and GitHub. Your GitHub login is only sent to api.github.com.
+XP, your hat, and the scratchpad are kept in `~/.local/share/kit/` (`%LOCALAPPDATA%\kit` on Windows). Other input isn't saved unless you press `s`.
 
 ## Tests
 
 ```sh
-python3 test_kit.py
+python3 -m unittest discover tests
 ```
 
 ---

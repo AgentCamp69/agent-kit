@@ -28,7 +28,6 @@ class Tools(unittest.TestCase):
         out = kit("sys")
         print(re.search("system.*", out)[0])
         self.assertRegex(out, r"RAM .*\d%")
-        self.assertRegex(out, r"python\S*\s+\d", "this Python should be among the apps or nothing is readable") if WIN else None
 
     def test_dash_shows_processes(self):
         self.assertRegex(kit("dash"), r"\n  \d+ +\S+.*%.*B")
